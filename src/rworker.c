@@ -6,8 +6,11 @@
 #define _GNU_SOURCE
 #include "rls.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -161,6 +164,81 @@ static void *io_main(void *arg) {
   return NULL;
 }
 
+// The worker's temporary files: R puts its tempdir() (/tmp/RtmpXXXXXX) under $TMPDIR, and only
+// removes it when it quits normally, which a stopped (SIGTERM, SIGKILL) worker doesn't. So each
+// worker gets its own $TMPDIR, $TMPDIR/rls-<rls pid>-XXXXXX, that rls removes once the worker is
+// gone; and those of an rls that died without cleaning up are removed by the next one.
+static char tmp_dir[PATH_MAX];
+
+static const char *tmp_base(void) {
+  const char *t = getenv("TMPDIR");
+  return t && t[0] == '/' ? t : "/tmp";
+}
+
+static int rm_entry(const char *path, const struct stat *st, int flag, struct FTW *ftw) {
+  (void)st, (void)flag, (void)ftw;
+  remove(path);
+  return 0;
+}
+
+static void rm_tree(const char *dir) {
+  nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+static void sweep_stale_tmp(void) {
+  static bool swept;
+  if (swept) return;
+  swept = true;
+  const char *base = tmp_base();
+  DIR *d = opendir(base);
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    int owner;
+    char rest[16];
+    if (sscanf(e->d_name, "rls-%d-%15s", &owner, rest) != 2 || owner <= 0 || strlen(rest) != 6)
+      continue;
+    if (owner == getpid() || kill(owner, 0) == 0 || errno != ESRCH) continue;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", base, e->d_name) < (int)sizeof path) rm_tree(path);
+  }
+  closedir(d);
+}
+
+static void tmp_make(void) {
+  sweep_stale_tmp();
+  if (snprintf(tmp_dir, sizeof tmp_dir, "%s/rls-%d-XXXXXX", tmp_base(), (int)getpid()) >=
+          (int)sizeof tmp_dir ||
+      !mkdtemp(tmp_dir))
+    tmp_dir[0] = 0; // (then R's own default: a leftover on a kill, as before)
+}
+
+static void tmp_remove(void) {
+  if (!tmp_dir[0]) return;
+  rm_tree(tmp_dir);
+  tmp_dir[0] = 0;
+}
+
+// the environment for the worker: rls's, with TMPDIR set to its own directory (built before
+// fork(): after it, in the child of a threaded process, only async-signal-safe calls)
+static char **worker_env(void) {
+  extern char **environ;
+  size_t n = 0;
+  while (environ[n]) n++;
+  char **env = calloc(n + 2, sizeof *env);
+  if (!env) return NULL;
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++)
+    if (!tmp_dir[0] || strncmp(environ[i], "TMPDIR=", 7)) env[k++] = environ[i];
+  static char var[PATH_MAX + 8];
+  if (tmp_dir[0]) {
+    snprintf(var, sizeof var, "TMPDIR=%s", tmp_dir);
+    env[k++] = var;
+  }
+  env[k] = NULL;
+  return env;
+}
+
 static int log_fd(void) {
   const char *path = getenv("RLS_LOG");
   if (path && *path) {
@@ -191,10 +269,13 @@ void worker_start(void) {
   int req[2] = {-1, -1}, resp[2] = {-1, -1}, script[2] = {-1, -1};
   int lfd = -1;
   pid_t p = -1;
+  char **env = NULL;
   if (pipe2(req, O_CLOEXEC) || pipe2(resp, O_CLOEXEC) || pipe2(script, O_CLOEXEC)) {
     rlog("worker: pipe: %s", strerror(errno));
   } else {
     lfd = log_fd();
+    tmp_make();
+    env = worker_env();
     p = fork();
     if (p < 0) rlog("worker: fork: %s", strerror(errno));
   }
@@ -202,6 +283,8 @@ void worker_start(void) {
     int fds[] = {req[0], req[1], resp[0], resp[1], script[0], script[1], lfd};
     for (size_t i = 0; i < sizeof fds / sizeof *fds; i++)
       if (fds[i] >= 0) close(fds[i]);
+    free(env);
+    tmp_remove();
     delay_ms = delay_ms * 2 > 30000 ? 30000 : delay_ms * 2;
     restart_at = now_ms() + delay_ms;
     return;
@@ -216,9 +299,14 @@ void worker_start(void) {
     dup2(resp[1], 4);
     for (int fd = 5; fd < 256; fd++) close(fd);
     signal(SIGPIPE, SIG_DFL);
-    execlp(r, r, "--no-save", "--no-restore", "--no-init-file", "--no-echo", (char *)NULL);
+    char *argv[] = {(char *)r, "--no-save", "--no-restore", "--no-init-file", "--no-echo", NULL};
+    if (env)
+      execvpe(r, argv, env);
+    else
+      execvp(r, argv);
     _exit(127);
   }
+  free(env);
   setpgid(p, p); // (also here: so kill(-pid) works even before the child has run)
   close(lfd);
   close(script[0]);
@@ -321,6 +409,8 @@ static void reap(void) {
     kill(pid, SIGKILL); // (in case it has no group yet)
     waitpid(pid, &st, 0);
   }
+  kill(-pid, SIGKILL); // (what it started, still running: a system() that outlived it)
+  tmp_remove();
   pid = -1;
   req_fd = resp_fd = -1; // (the I/O thread closes them)
   if (wake[1] >= 0) close(wake[1]); // (ends the I/O thread, if it's still in poll())

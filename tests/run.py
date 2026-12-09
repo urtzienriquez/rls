@@ -647,7 +647,7 @@ def formatting_chunks(c):
 
 @test
 def console_snapshot(c):
-    env = c.env
+    env = dict(c.env, TMPDIR=TMP)  # (this R is killed below: its tempdir goes with the test's)
     console = subprocess.Popen(["R", "--no-save", "--quiet", "--interactive"], stdin=subprocess.PIPE,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, text=True)
     try:
