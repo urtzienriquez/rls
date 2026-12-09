@@ -12,6 +12,7 @@ struct Json {
   bool b;
   double n;
   char *s;      // J_STR
+  size_t slen;  // J_STR: its length (it may hold a \0: "\u0000"; 0: strlen(s))
   Json *child;  // J_ARR / J_OBJ: first element
   Json *last;   // J_ARR / J_OBJ: last element (for appending)
   Json *next;   // sibling in the parent's list
@@ -36,7 +37,11 @@ Json *json_set(Json *obj, const char *key, Json *v);
 // reading (NULL-safe: a NULL object gives the default)
 Json *json_get(const Json *obj, const char *key);
 const char *json_get_str(const Json *obj, const char *key, const char *def);
+// ... and its length in *len (all of it: a string may hold a \0)
+const char *json_get_strn(const Json *obj, const char *key, const char *def, size_t *len);
 double json_get_num(const Json *obj, const char *key, double def);
+// ... as an int: clamped to +-1e9 (a client's huge or odd number: a cast would be undefined)
+int json_get_int(const Json *obj, const char *key, int def);
 bool json_get_bool(const Json *obj, const char *key, bool def);
 size_t json_len(const Json *arr);
 Json *json_clone(const Json *v);                // deep copy (without siblings)

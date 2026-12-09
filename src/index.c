@@ -180,6 +180,8 @@ static void rescan(void) {
   refresh();
 }
 
+bool index_libraries_known(void) { return installed.n > 0; }
+
 Package *index_package(const char *name) {
   Package *p = map_get(&installed, name);
   if (!p || p->removed) {

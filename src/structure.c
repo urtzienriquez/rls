@@ -79,7 +79,8 @@ static int trim_blank(const Doc *d, int from, int to) {
 
 Json *folding_ranges(Doc *d) {
   Json *out = json_arr();
-  if (d->tree) fold_walk(ts_tree_root_node(d->tree), out, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) fold_walk(doc_root(d, i), out, 0);
   Analysis *a = d->an;
   // section comments: to the next one of the same or a higher level
   bool *section_line = calloc((size_t)d->nlines + 1, 1);
@@ -116,7 +117,8 @@ Json *folding_ranges(Doc *d) {
   }
   free(section_line);
   // chunks, and the prose's headings
-  for (int c = 0; c < d->nchunks; c++) add_fold(out, d->chunks[c].header, d->chunks[c].end, NULL);
+  for (int c = 0; c < d->nchunks; c++) // (an unclosed one: to the last line)
+    add_fold(out, d->chunks[c].header, d->chunks[c].end < d->nlines ? d->chunks[c].end : d->nlines - 1, NULL);
   if (d->lang != LANG_R) {
     bool *code = calloc((size_t)d->nlines + 1, 1);
     bool fence = false;
@@ -175,11 +177,12 @@ Json *selection_ranges(Doc *d, const Json *positions) {
     uint32_t off = doc_offset(d, p);
     uint32_t st[512], en[512];
     int n = 0;
-    if (d->tree && doc_in_r(d, off)) {
-      TSNode node = ts_node_descendant_for_byte_range(ts_tree_root_node(d->tree), off, off);
+    TSNode root = doc_root_at(d, off);
+    if (!ts_node_is_null(root) && doc_in_r(d, off)) {
+      TSNode node = ts_node_descendant_for_byte_range(root, off, off);
       // (at an identifier's end: that identifier, not what follows)
       if (off > 0 && !is(node, "identifier")) {
-        TSNode b = ts_node_descendant_for_byte_range(ts_tree_root_node(d->tree), off - 1, off - 1);
+        TSNode b = ts_node_descendant_for_byte_range(root, off - 1, off - 1);
         if (is(b, "identifier")) node = b;
       }
       for (; !ts_node_is_null(node) && n < 510; node = ts_node_parent(node)) {
@@ -193,7 +196,7 @@ Json *selection_ranges(Doc *d, const Json *positions) {
       for (int c = 0; c < d->nchunks; c++)
         if (line >= d->chunks[c].start && line < d->chunks[c].end && d->chunks[c].end > d->chunks[c].start) {
           uint32_t s = d->lines[d->chunks[c].start], e = line_end(d, d->chunks[c].end - 1);
-          if (!n || s <= st[n - 1]) {
+          if (!n || (s <= st[n - 1] && e >= en[n - 1] && (s != st[n - 1] || e != en[n - 1]))) {
             st[n] = s;
             en[n++] = e;
           }
@@ -398,7 +401,8 @@ static void prose_links(const Doc *d, Json *out) {
 
 Json *document_links(Doc *d) {
   Json *out = json_arr();
-  if (d->tree) link_walk(d, ts_tree_root_node(d->tree), out, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) link_walk(d, doc_root(d, i), out, 0);
   prose_links(d, out);
   return out;
 }
@@ -477,13 +481,14 @@ static void colour_walk(const Doc *d, TSNode n, Json *out, int depth) {
 
 Json *document_colors(Doc *d) {
   Json *out = json_arr();
-  if (d->tree) colour_walk(d, ts_tree_root_node(d->tree), out, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) colour_walk(d, doc_root(d, i), out, 0);
   return out;
 }
 
 static int channel(const Json *c, const char *k) {
   double v = json_get_num(c, k, 1) * 255.0 + 0.5;
-  return v < 0 ? 0 : v > 255 ? 255 : (int)v;
+  return !(v >= 0) ? 0 : v > 255 ? 255 : (int)v; // (NaN too)
 }
 
 static void presentation(Json *out, const char *label, Json *range) {
@@ -686,7 +691,7 @@ static int by_tok_start(const void *a, const void *b) {
 static uint32_t *semantic_data(Doc *d, uint32_t lo, uint32_t hi, int *count) {
   Sem s = {.d = d, .lo = lo, .hi = hi};
   *count = 0;
-  if (!d->tree) return NULL;
+  if (!d->ntrees) return NULL;
   Analysis *a = d->an;
   s.natt = index_attached(d, s.att, 128);
   for (int i = 0; i < s.natt; i++) index_ensure(s.att[i]);
@@ -698,7 +703,8 @@ static uint32_t *semantic_data(Doc *d, uint32_t lo, uint32_t hi, int *count) {
   }
   qsort(s.scope_starts, (size_t)s.nscopes, sizeof *s.scope_starts, by_scope_start);
   s.deprecated = calloc((size_t)a->ndefs + 1, 1);
-  sem_walk(&s, ts_tree_root_node(d->tree), 0, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) sem_walk(&s, doc_root(d, i), 0, 0);
   free(s.scope_starts);
   free(s.deprecated);
   if (s.n) qsort(s.toks, (size_t)s.n, sizeof *s.toks, by_tok_start);

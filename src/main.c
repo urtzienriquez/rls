@@ -27,7 +27,7 @@ static void mark_dirty(Doc *d) {
   double now = now_ms();
   map_put(&dirty, d->uri, (void *)(intptr_t)(now + 150));
   if (now + 150 < next_due) next_due = now + 150;
-  double delay = json_get_num(g_init_options, "lintDelay", 500);
+  double delay = json_get_int(g_init_options, "lintDelay", 500);
   if (delay >= 0) {
     map_put(&lint_dirty, d->uri, (void *)(intptr_t)(now + delay));
     if (now + delay < next_due) next_due = now + delay;
@@ -144,7 +144,7 @@ static void initialize(Json *params, Json *id) {
     json_free(g_init_options);
     g_init_options = json_obj();
   }
-  g_doc_width = (int)json_get_num(g_init_options, "docWidth", 80);
+  g_doc_width = json_get_int(g_init_options, "docWidth", 80);
   const char *root_uri = json_get_str(params, "rootUri", NULL);
   char *root = root_uri ? uri_to_path(root_uri) : NULL;
   if (!root && json_get_str(params, "rootPath", NULL)) root = strdup(json_get_str(params, "rootPath", NULL));
@@ -253,15 +253,17 @@ static void handle_request(const char *method, Json *params, Json *id) {
   else if (!strcmp(method, "textDocument/semanticTokens/range")) lsp_respond(id, semantic_tokens(d, json_get(params, "range"), NULL));
   else if (!strcmp(method, "textDocument/prepareRename")) lsp_respond(id, prepare_rename(d, off));
   else if (!strcmp(method, "textDocument/rename")) {
-    Json *edit = rename_symbol(d, off, json_get_str(params, "newName", ""));
+    const char *why;
+    Json *edit = rename_symbol(d, off, json_get_str(params, "newName", ""), &why);
     if (edit) lsp_respond(id, edit);
-    else lsp_error(id, -32602, "nothing to rename here");
+    else lsp_error(id, -32602, why);
   } else if (!strcmp(method, "textDocument/formatting")) formatting(d, 0, -1, id);
   else if (!strcmp(method, "textDocument/rangeFormatting")) {
     Json *range = json_get(params, "range");
-    int first = (int)json_get_num(json_get(range, "start"), "line", 0);
+    int first = json_get_int(json_get(range, "start"), "line", 0);
     Json *end = json_get(range, "end");
-    int last = (int)json_get_num(end, "line", first);
+    int last = json_get_int(end, "line", first);
+    if (last < 0) last = 0; // (-1 would be the whole document)
     if (last > first && json_get_num(end, "character", 0) == 0) last--; // (a range ending at a line's start)
     formatting(d, first, last, id);
   } else lsp_error(id, -32601, "method not supported");
@@ -276,7 +278,9 @@ static void handle_notification(const char *method, Json *params) {
     _exit(shutting_down ? 0 : 1);
   } else if (!strcmp(method, "textDocument/didOpen")) {
     Json *td = json_get(params, "textDocument");
-    Doc *d = doc_open(json_get_str(td, "uri", ""), json_get_str(td, "text", ""), (int)json_get_num(td, "version", 0),
+    size_t tlen;
+    const char *text = json_get_strn(td, "text", "", &tlen); // (all of it: "\u0000" is a character)
+    Doc *d = doc_open(json_get_str(td, "uri", ""), text, tlen, json_get_int(td, "version", 0),
                       json_get_str(td, "languageId", NULL));
     workspace_track(d->path);
     publish_diagnostics(d);
@@ -296,7 +300,7 @@ static void handle_notification(const char *method, Json *params) {
   } else if (!strcmp(method, "textDocument/didChange")) {
     Doc *d = doc_of(params);
     if (d) {
-      doc_change(d, json_get(params, "contentChanges"), (int)json_get_num(json_get(params, "textDocument"), "version", 0));
+      doc_change(d, json_get(params, "contentChanges"), json_get_int(json_get(params, "textDocument"), "version", 0));
       mark_dirty(d);
     }
   } else if (!strcmp(method, "textDocument/didSave")) {

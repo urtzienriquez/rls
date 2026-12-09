@@ -511,9 +511,10 @@ Analysis *analyze(const Doc *d) {
   Analysis *a = calloc(1, sizeof *a);
   GROW(a->scopes, a->nscopes, a->cscopes);
   a->scopes[a->nscopes++] = (Scope){0, d->len, -1, -1};
-  if (!d->tree) return a;
+  if (!d->ntrees) return a;
   Walk w = {d, a, 0};
-  walk(&w, ts_tree_root_node(d->tree), 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) walk(&w, doc_root(d, i), 0);
   index_defs(a);
   return a;
 }

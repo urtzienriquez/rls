@@ -72,6 +72,14 @@ static int split_lines(const char *s, size_t len, Line **out) {
 
 static bool line_eq(Line a, Line b) { return a.n == b.n && memcmp(a.s, b.s, a.n) == 0; }
 
+// does the line starting at off begin inside a string ("a\nb": the b line)? Its text is the
+// string's, not indentation to change
+static bool in_string(TSNode root, uint32_t off) {
+  for (TSNode n = ts_node_descendant_for_byte_range(root, off, off); !ts_node_is_null(n); n = ts_node_parent(n))
+    if (!strcmp(ts_node_type(n), "string") && ts_node_start_byte(n) < off && off < ts_node_end_byte(n)) return true;
+  return false;
+}
+
 static void on_format(void *ud, bool ok, const char *result) {
   Part *p = ud;
   Job *j = p->job;
@@ -88,15 +96,25 @@ static void on_format(void *ud, bool ok, const char *result) {
     // the new text: indentation back, and the final newline as before
     Str nt = {0};
     const char *r = result;
+    TSParser *ps = NULL;
+    TSTree *t = NULL;
+    if (p->indent) {
+      ps = ts_parser_new();
+      ts_parser_set_language(ps, tree_sitter_r());
+      t = ts_parser_parse_string(ps, NULL, result, (uint32_t)strlen(result));
+    }
     while (*r) {
       const char *e = strchr(r, '\n');
       size_t k = e ? (size_t)(e - r) : strlen(r);
-      if (p->indent && k > 0) str_cat(&nt, p->indent);
+      if (p->indent && k > 0 && !(r > result && t && in_string(ts_tree_root_node(t), (uint32_t)(r - result))))
+        str_cat(&nt, p->indent);
       str_add(&nt, r, k);
       if (!e) break;
       str_ch(&nt, '\n');
       r = e + 1;
     }
+    if (t) ts_tree_delete(t);
+    if (ps) ts_parser_delete(ps);
     if (olen > 0 && orig[olen - 1] == '\n' && (nt.len == 0 || nt.s[nt.len - 1] != '\n')) str_ch(&nt, '\n');
     if (!nt.s) str_cat(&nt, "");
     Line *a, *b;
@@ -125,27 +143,55 @@ static void on_format(void *ud, bool ok, const char *result) {
   if (--j->pending == 0) finish(j);
 }
 
-static void add_part(Job *j, Doc *d, uint32_t start, uint32_t end, bool keep_indent, const char *styler) {
+enum { INDENT_NONE, INDENT_FIRST, INDENT_COMMON };
+
+// the indentation every non-blank line of [start, end) has (a chunk in a list item: its code is
+// indented as its fence is); NULL if none
+static char *common_indent(const Doc *d, uint32_t start, uint32_t end) {
+  size_t n = SIZE_MAX;
+  const char *first = NULL;
+  for (uint32_t ls = start; ls < end;) {
+    uint32_t k = ls;
+    while (k < end && (d->text[k] == ' ' || d->text[k] == '\t')) k++;
+    if (k < end && d->text[k] != '\n' && d->text[k] != '\r') {
+      if (!first) {
+        first = d->text + ls;
+        n = k - ls;
+      } else {
+        size_t m = 0;
+        while (m < n && m < k - ls && d->text[ls + m] == first[m]) m++;
+        n = m;
+      }
+    }
+    const char *nl = memchr(d->text + k, '\n', end - k);
+    ls = nl ? (uint32_t)(nl - d->text) + 1 : end;
+  }
+  return first && n > 0 && n != SIZE_MAX ? xstrndup(first, n) : NULL;
+}
+
+static void add_part(Job *j, Doc *d, uint32_t start, uint32_t end, int keep_indent, const char *styler) {
   if (end <= start) return;
   Part *p = calloc(1, sizeof *p);
   p->job = j;
   p->start = start;
   p->end = end;
-  if (keep_indent) {
+  if (keep_indent == INDENT_FIRST) {
     uint32_t k = start;
     while (k < end && (d->text[k] == ' ' || d->text[k] == '\t')) k++;
     if (k > start) p->indent = xstrndup(d->text + start, k - start);
+  } else if (keep_indent == INDENT_COMMON) {
+    p->indent = common_indent(d, start, end);
   }
   char *text = xstrndup(d->text + start, end - start);
   // lineWidth (0: off): calls that don't fit, or span lines, get one argument per line
-  int width = (int)json_get_num(g_init_options, "lineWidth", 0);
+  int width = json_get_int(g_init_options, "lineWidth", 0);
   if (width > 0 && p->indent) width -= (int)strlen(p->indent);
   if (width < 0) width = 1;
   char w[16];
   snprintf(w, sizeof w, "%d", width);
   const char *args[] = {text, styler, w};
   j->pending++;
-  worker_call("format", args, 3, (int)json_get_num(g_init_options, "formatTimeout", 60000), on_format, p);
+  worker_call("format", args, 3, json_get_int(g_init_options, "formatTimeout", 60000), on_format, p);
   free(text);
 }
 
@@ -174,7 +220,7 @@ static void format_job(Doc *d, int first, int last, Json *id, void (*done)(void 
   if (d->lang == LANG_R) {
     uint32_t s = d->lines[first];
     uint32_t e = last + 1 < d->nlines ? d->lines[last + 1] : d->len;
-    add_part(j, d, s, e, ranged, styler);
+    add_part(j, d, s, e, ranged ? INDENT_FIRST : INDENT_NONE, styler);
   } else {
     for (int c = 0; c < d->nchunks; c++) {
       int cs = d->chunks[c].start, ce = d->chunks[c].end; // [cs, ce)
@@ -182,7 +228,7 @@ static void format_job(Doc *d, int first, int last, Json *id, void (*done)(void 
       int a = cs < first ? first : cs, b = ce - 1 > last ? last : ce - 1;
       uint32_t s = d->lines[a];
       uint32_t e = b + 1 < d->nlines ? d->lines[b + 1] : d->len;
-      add_part(j, d, s, e, ranged && (a != cs || b != ce - 1), styler);
+      add_part(j, d, s, e, ranged && (a != cs || b != ce - 1) ? INDENT_FIRST : INDENT_COMMON, styler);
     }
   }
   if (--j->pending == 0) finish(j);

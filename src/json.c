@@ -27,6 +27,7 @@ Json *json_strn(const char *s, size_t n) {
   v->s = malloc(n + 1);
   memcpy(v->s, s, n);
   v->s[n] = 0;
+  v->slen = n;
   return v;
 }
 Json *json_str(const char *s) { return s ? json_strn(s, strlen(s)) : json_null(); }
@@ -73,6 +74,18 @@ Json *json_get(const Json *obj, const char *key) {
 const char *json_get_str(const Json *obj, const char *key, const char *def) {
   Json *v = json_get(obj, key);
   return v && v->type == J_STR ? v->s : def;
+}
+
+const char *json_get_strn(const Json *obj, const char *key, const char *def, size_t *len) {
+  Json *v = json_get(obj, key);
+  const char *s = v && v->type == J_STR ? v->s : def;
+  *len = !s ? 0 : v && v->type == J_STR && v->slen ? v->slen : strlen(s);
+  return s;
+}
+
+int json_get_int(const Json *obj, const char *key, int def) {
+  double v = json_get_num(obj, key, def);
+  return v != v ? def : v < -1e9 ? -1000000000 : v > 1e9 ? 1000000000 : (int)v;
 }
 
 double json_get_num(const Json *obj, const char *key, double def) {
@@ -148,7 +161,7 @@ static size_t utf8_put(char *out, unsigned cp) {
   return 4;
 }
 
-static char *parse_string_raw(Parser *ps) {
+static char *parse_string_raw(Parser *ps, size_t *len) {
   if (ps->p >= ps->end || *ps->p != '"') return NULL;
   ps->p++;
   // the decoded string is never longer than the encoded one
@@ -192,6 +205,7 @@ static char *parse_string_raw(Parser *ps) {
   if (ps->p >= ps->end) goto bad;
   ps->p++; // closing quote
   *o = 0;
+  if (len) *len = (size_t)(o - out);
   return out;
 bad:
   free(out);
@@ -215,7 +229,7 @@ static Json *parse_container(Parser *ps, bool is_obj) {
     skip_ws(ps);
     char *key = NULL;
     if (is_obj) {
-      key = parse_string_raw(ps);
+      key = parse_string_raw(ps, NULL);
       if (!key) goto bad;
       skip_ws(ps);
       if (ps->p >= ps->end || *ps->p != ':') {
@@ -255,10 +269,12 @@ static Json *parse_value(Parser *ps) {
   if (c == '{') return parse_container(ps, true);
   if (c == '[') return parse_container(ps, false);
   if (c == '"') {
-    char *s = parse_string_raw(ps);
+    size_t n;
+    char *s = parse_string_raw(ps, &n);
     if (!s) return NULL;
     Json *v = jnew(J_STR);
     v->s = s;
+    v->slen = n;
     return v;
   }
   if (lit(ps, "true")) return json_bool(true);
@@ -384,7 +400,12 @@ Json *json_clone(const Json *v) {
   Json *c = jnew(v->type);
   c->b = v->b;
   c->n = v->n;
-  if (v->s) c->s = strdup(v->s);
+  if (v->s) {
+    size_t n = v->slen ? v->slen : strlen(v->s);
+    c->s = malloc(n + 1);
+    memcpy(c->s, v->s, n + 1);
+    c->slen = v->slen;
+  }
   for (Json *k = v->child; k; k = k->next) {
     Json *kc = json_clone(k);
     if (k->key) kc->key = strdup(k->key);

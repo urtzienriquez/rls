@@ -1,7 +1,9 @@
 # rls
 
 A language server for R, in C. It works without R.nvim, without the `languageserver` package and
-without an R console. It covers R scripts and the R chunks of R Markdown, Quarto and Rnw documents.
+without an R console. It covers R scripts and the R chunks of R Markdown, Quarto and Rnw documents
+(each chunk parsed on its own: a statement left unfinished in one is an error there, not the start
+of the next chunk's).
 
 - **completion**: arguments (`name = `), data frame columns and list names (`df$`, `x[["`,
   `df |> filter(`, `ggplot(df, aes(`), with the columns earlier steps make (`mutate(z = )`,
@@ -14,12 +16,15 @@ without an R console. It covers R scripts and the R chunks of R Markdown, Quarto
   console objects (class, dimensions, names)
 - **signature help** (with roxygen `@param` descriptions for your functions), go to definition
   (into a package function's source, opened read-only from `~/.cache/rls/src`), declaration,
-  references, rename, document highlights
+  references, rename (a parameter's name in calls of its function too, `f(a = 1)`; a name R
+  needs backticks for gets them; reserved words are refused), document highlights
 - **go to implementation**: a generic's S3 methods (`summary` -> `summary.myclass`) and S4 methods
   (`setMethod`); on a method, its generic
 - **call hierarchy** (incoming and outgoing calls, across files) and **type hierarchy**
   (`setClass(contains =)`, `setRefClass`, `R6Class(inherit =)`)
-- **code lenses**: "▶ Run test" on `test_that()` (client command `rls.runTest`)
+- **code lenses**: "▶ Run test" on `test_that()`, `describe()`, `it()` (client command
+  `rls.runTest`, arguments: the file's URI, the description's *value* (escapes decoded:
+  `"adds \"q\""` gives `adds "q"`; quote it yourself for R), the call's line, 0-based)
 - **semantic tokens**: namespaces, functions, parameters, variables, properties (`x$name`); modifiers
   `declaration`, `defaultLibrary` (packages'), `readonly` (loop variables), `global` (a file's
   variables used in a function), `deprecated` (functions calling `.Deprecated()`)

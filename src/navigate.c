@@ -112,7 +112,7 @@ static Json *file_item(const Doc *d) {
 static const Def *item_def(const Json *item, Doc **where) {
   const Json *data = json_get(item, "data");
   Doc *d = doc_get(json_get_str(data, "uri", ""));
-  double start = json_get_num(data, "start", -1);
+  int start = json_get_int(data, "start", -1);
   *where = d;
   if (!d || start < 0) return NULL;
   for (int i = 0; i < d->an->ndefs; i++)
@@ -278,8 +278,8 @@ Json *type_hierarchy_prepare(Doc *d, uint32_t off) {
   Ident id;
   if (ident_at(d, off, &id) && !id.member) {
     snprintf(name, sizeof name, "%s", id.name);
-  } else if (d->tree) { // a string: "Person"
-    TSNode n = ts_node_descendant_for_byte_range(ts_tree_root_node(d->tree), off, off);
+  } else if (!ts_node_is_null(doc_root_at(d, off))) { // a string: "Person"
+    TSNode n = ts_node_descendant_for_byte_range(doc_root_at(d, off), off, off);
     if (is(n, "string_content")) node_text(d, n, name, sizeof name);
   }
   if (!name[0]) return NULL;
@@ -327,6 +327,72 @@ Json *type_hierarchy_subtypes(const Json *item) {
 // ---------------------------------------------------------------------------------------------
 // code lenses: "Run test" on test_that()
 
+static void put_utf8(Str *b, unsigned long cp) {
+  if (cp == 0 || cp > 0x10FFFF) return; // (R refuses these: "nul character not allowed")
+  if (cp < 0x80) str_ch(b, (char)cp);
+  else if (cp < 0x800) str_fmt(b, "%c%c", (char)(0xC0 | cp >> 6), (char)(0x80 | (cp & 0x3F)));
+  else if (cp < 0x10000)
+    str_fmt(b, "%c%c%c", (char)(0xE0 | cp >> 12), (char)(0x80 | (cp >> 6 & 0x3F)), (char)(0x80 | (cp & 0x3F)));
+  else
+    str_fmt(b, "%c%c%c%c", (char)(0xF0 | cp >> 18), (char)(0x80 | (cp >> 12 & 0x3F)), (char)(0x80 | (cp >> 6 & 0x3F)),
+            (char)(0x80 | (cp & 0x3F)));
+}
+
+// one of R's escapes (\n, \", \x41, \u{e9}, \101, ...) -> what it stands for
+static void put_escape(Str *b, const char *s, size_t n) {
+  if (n < 2) {
+    str_add(b, s, n);
+    return;
+  }
+  const char *simple = "n\nt\tr\ra\ab\bf\fv\v\\\\\"\"''``  ";
+  for (const char *k = simple; *k; k += 2)
+    if (s[1] == *k && n == 2) {
+      str_ch(b, k[1]);
+      return;
+    }
+  char digits[16];
+  size_t m = 0;
+  int base = 16;
+  const char *p = s + 2;
+  if (s[1] >= '0' && s[1] <= '7') { // \ooo
+    base = 8;
+    p = s + 1;
+  } else if (s[1] != 'x' && s[1] != 'u' && s[1] != 'U') {
+    str_add(b, s, n);
+    return;
+  }
+  for (const char *e = s + n; p < e && m < sizeof digits - 1; p++)
+    if (*p != '{' && *p != '}') digits[m++] = *p;
+  digits[m] = 0;
+  if (!m) {
+    str_add(b, s, n);
+    return;
+  }
+  put_utf8(b, strtoul(digits, NULL, base));
+}
+
+// a string literal's value (its escapes, in its string_content, decoded)
+static char *string_value(const Doc *d, TSNode v) {
+  Str b = {0};
+  uint32_t c = ts_node_named_child_count(v);
+  for (uint32_t i = 0; i < c; i++) {
+    TSNode k = ts_node_named_child(v, i);
+    if (!is(k, "string_content")) continue;
+    uint32_t at = ts_node_start_byte(k);
+    uint32_t ne = ts_node_named_child_count(k);
+    for (uint32_t j = 0; j < ne; j++) {
+      TSNode x = ts_node_named_child(k, j);
+      if (!is(x, "escape_sequence")) continue;
+      uint32_t s = ts_node_start_byte(x), e = ts_node_end_byte(x);
+      str_add(&b, d->text + at, s - at);
+      put_escape(&b, d->text + s, e - s);
+      at = e;
+    }
+    str_add(&b, d->text + at, ts_node_end_byte(k) - at);
+  }
+  return b.s ? str_take(&b) : strdup("");
+}
+
 static void test_lenses(Doc *d, TSNode n, Json *out, int depth) {
   if (depth > 50) return;
   if (is(n, "call")) {
@@ -339,10 +405,8 @@ static void test_lenses(Doc *d, TSNode n, Json *out, int depth) {
       TSNode a0 = ts_node_named_child(args, 0);
       TSNode v = is(a0, "argument") ? field(a0, "value") : (TSNode){0};
       if (is(v, "string")) {
-        char desc[512] = "";
-        uint32_t c = ts_node_named_child_count(v);
-        for (uint32_t i = 0; i < c; i++)
-          if (is(ts_node_named_child(v, i), "string_content")) node_text(d, ts_node_named_child(v, i), desc, sizeof desc);
+        // the description's value, not its source: "adds \"q\"" -> adds "q"
+        char *desc = string_value(d, v);
         Json *l = json_push(out, json_obj());
         json_set(l, "range", doc_range(d, ts_node_start_byte(n), ts_node_start_byte(n)));
         Json *cmd = json_set(l, "command", json_obj());
@@ -351,6 +415,7 @@ static void test_lenses(Doc *d, TSNode n, Json *out, int depth) {
         Json *args2 = json_set(cmd, "arguments", json_arr());
         json_push(args2, json_str(d->uri));
         json_push(args2, json_str(desc));
+        free(desc);
         json_push(args2, json_num(doc_line_of(d, ts_node_start_byte(n))));
       }
       if (strcmp(fn, "describe") != 0) return;
@@ -367,7 +432,8 @@ static void test_lenses(Doc *d, TSNode n, Json *out, int depth) {
 Json *code_lenses(Doc *d) {
   Json *out = json_arr();
   if (!json_get_bool(g_init_options, "codeLens", true)) return out;
-  if (d->tree) test_lenses(d, ts_tree_root_node(d->tree), out, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) test_lenses(d, doc_root(d, i), out, 0);
   return out;
 }
 
@@ -452,7 +518,10 @@ Json *will_rename_files(const Json *params) {
     char *o = uri_to_path(json_get_str(f, "oldUri", "")), *n = uri_to_path(json_get_str(f, "newUri", ""));
     if (o && n) {
       char *real = realpath(o, NULL);
-      Renamed r = {real ? real : o, n, strlen(real ? real : o), workspace_root_of(real ? real : o), changes};
+      // (the project: by the path as the editor spells it, links and all, as its roots are)
+      const char *root = workspace_root_of(o);
+      if (!root) root = workspace_root_of(real ? real : o);
+      Renamed r = {real ? real : o, n, strlen(real ? real : o), root, changes};
       if (r.root) doc_foreach(renamed_in, &r);
       free(real);
     }

@@ -40,7 +40,9 @@ typedef struct Doc {
   int nlines;
   Chunk *chunks; // R chunks (LANG_RMD/LANG_RNW)
   int nchunks;
-  TSTree *tree;
+  TSTree **trees; // the parse: an R file's one tree; else a tree per R chunk (chunks[i]: NULL if
+                  // empty), each parsed alone, so a statement left open can't run into the next
+  int ntrees;     // 0: not parsed (a workspace file nobody has open; a document without chunks)
   Analysis *an;
   long long mtime; // workspace files: when read
 } Doc;
@@ -48,7 +50,7 @@ typedef struct Doc {
 extern bool g_utf8; // positions are UTF-8 (negotiated); else UTF-16
 
 Doc *doc_get(const char *uri);
-Doc *doc_open(const char *uri, const char *text, int version, const char *language_id);
+Doc *doc_open(const char *uri, const char *text, size_t len, int version, const char *language_id);
 void doc_change(Doc *d, const Json *changes, int version);
 void doc_drop(Doc *d);                 // forget a (not open) file
 void doc_close(Doc *d);                // back to a workspace file (or dropped)
@@ -63,6 +65,11 @@ int doc_column(const Doc *d, uint32_t off, int *line); // its column (LSP units)
 Json *doc_range(const Doc *d, uint32_t start, uint32_t end);
 int doc_line_of(const Doc *d, uint32_t off);
 bool doc_in_r(const Doc *d, uint32_t off); // is this offset R code (always, for an R file)?
+TSNode doc_root(const Doc *d, int i);           // trees[i]'s root (a null node if none)
+TSNode doc_root_at(const Doc *d, uint32_t off); // the root of the tree around off (null if none)
+bool doc_has_error(const Doc *d);               // a syntax error in any tree?
+void doc_ensure_trees(Doc *d);  // a workspace file's trees, for a while (its analysis is as before)
+void doc_release_trees(Doc *d); // ... and dropped again (not if open)
 
 // ---------------------------------------------------------------------------------------------
 // analysis (analysis.c): what the code defines and uses
@@ -196,6 +203,7 @@ typedef struct {
 void index_init(void);
 void index_set_libpaths(const char *lines); // from the worker: one per line
 Package *index_package(const char *name);   // NULL if not installed
+bool index_libraries_known(void);           // the libraries scanned (else nothing is installed)
 bool index_ensure(Package *p);              // loaded now? (else, requested from the worker)
 void index_received(const char *name, const char *data); // the worker built an index
 void index_tick(void); // (idle: diagnostics again once requested indexes are in)
@@ -268,7 +276,7 @@ bool package_source_request(Doc *d, const char *pkg_hint, const char *name, Json
 void implementation_request(Doc *d, uint32_t off, Json *id);
 Json *references(Doc *d, uint32_t off, bool include_decl);
 Json *highlights(Doc *d, uint32_t off);
-Json *rename_symbol(Doc *d, uint32_t off, const char *new_name);
+Json *rename_symbol(Doc *d, uint32_t off, const char *new_name, const char **why); // NULL: *why
 Json *prepare_rename(Doc *d, uint32_t off);
 void hover(Doc *d, uint32_t off, Json *id);           // responds itself (maybe later)
 void signature_help(Doc *d, uint32_t off, Json *id);  // responds itself

@@ -45,9 +45,12 @@ bool mkdirs(const char *path);
 long long file_mtime_ns(const char *path); // -1 if missing
 
 bool is_ident_char(unsigned char c); // R identifier characters (letters, digits, . _, UTF-8)
+bool r_reserved(const char *s);  // a reserved word (if, TRUE, NA_real_, ...), `...` or ..1, ..2
+bool r_syntactic(const char *s); // a name R takes as written (else it needs backticks)
 bool starts_with(const char *s, const char *prefix);
 char *uri_to_path(const char *uri);   // malloc'd
 char *path_to_uri(const char *path);  // malloc'd
+void path_clean(char *path);          // an absolute path without // . and .. (as written: links kept)
 
 void log_init(const char *path);
 void rlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

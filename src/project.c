@@ -136,6 +136,7 @@ Json *project_add_import(const Project *p, const char *pkg) {
   // where: the end of the Imports field (its last continuation line), else a new field after
   // Depends (else at the end)
   int line = 0, insert_line = -1, insert_col = 0;
+  char before = 0; // what's before that place (':' in an empty "Imports:"; ',' after "a,")
   bool in_imports = false, imports_found = false, in_depends = false;
   int depends_end = -1, last_line = 0;
   const char *text = NULL;
@@ -152,6 +153,7 @@ Json *project_add_import(const Project *p, const char *pkg) {
       insert_line = line;
       insert_col = (int)n;
       while (insert_col > 0 && isspace((unsigned char)l[insert_col - 1])) insert_col--;
+      if (insert_col > 0) before = l[insert_col - 1];
     }
     if (in_depends) depends_end = line;
     if (n) last_line = line;
@@ -161,7 +163,7 @@ Json *project_add_import(const Project *p, const char *pkg) {
   char buf[300];
   int at_line, at_col;
   if (imports_found) {
-    snprintf(buf, sizeof buf, ",\n    %s", pkg);
+    snprintf(buf, sizeof buf, "%s\n    %s", before == ':' || before == ',' ? "" : ",", pkg);
     at_line = insert_line;
     at_col = insert_col;
   } else {

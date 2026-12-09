@@ -29,12 +29,15 @@ static void index_lines(Doc *d) {
   d->lines = xrealloc(d->lines, sizeof *d->lines * (size_t)cap);
   d->nlines = 0;
   d->lines[d->nlines++] = 0;
+  // (line breaks as LSP has them: \n, \r\n, and \r alone)
   for (uint32_t i = 0; i < d->len; i++)
-    if (d->text[i] == '\n') {
+    if (d->text[i] == '\n' || (d->text[i] == '\r' && (i + 1 == d->len || d->text[i + 1] != '\n'))) {
       GROW(d->lines, d->nlines, cap);
       d->lines[d->nlines++] = i + 1;
     }
 }
+
+static bool lone_cr(const Doc *d, uint32_t i) { return d->text[i] == '\r' && (i + 1 == d->len || d->text[i + 1] != '\n'); }
 
 int doc_line_of(const Doc *d, uint32_t off) {
   int lo = 0, hi = d->nlines - 1;
@@ -48,25 +51,53 @@ int doc_line_of(const Doc *d, uint32_t off) {
 
 static uint32_t line_end(const Doc *d, int line) {
   uint32_t e = line + 1 < d->nlines ? d->lines[line + 1] - 1 : d->len;
-  if (e > d->lines[line] && d->text[e - 1] == '\r') e--;
+  if (e > d->lines[line] && e < d->len && d->text[e] == '\n' && d->text[e - 1] == '\r') e--;
   return e;
 }
 
-static int utf8_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; }
+// the length of the character at s (n bytes left): a valid UTF-8 sequence's, else 1 (a Latin-1
+// file's é, a stray byte: one byte, one unit, both ways)
+static int utf8_len(const char *s, uint32_t n) {
+  const unsigned char *u = (const unsigned char *)s;
+  int k = u[0] < 0x80 ? 1 : u[0] >= 0xC2 && u[0] < 0xE0 ? 2 : u[0] >= 0xE0 && u[0] < 0xF0 ? 3 : u[0] >= 0xF0 && u[0] < 0xF5 ? 4 : 0;
+  if (k == 0 || (uint32_t)k > n) return 1;
+  for (int i = 1; i < k; i++)
+    if ((u[i] & 0xC0) != 0x80) return 1;
+  if (k == 3 && ((u[0] == 0xE0 && u[1] < 0xA0) || (u[0] == 0xED && u[1] >= 0xA0))) return 1; // (overlong, surrogate)
+  if (k == 4 && ((u[0] == 0xF0 && u[1] < 0x90) || (u[0] == 0xF4 && u[1] >= 0x90))) return 1;
+  return k;
+}
+
+// the line's bytes [p, e): the offset of the character holding `want` (UTF-8 mode: not inside one)
+static uint32_t char_start(const Doc *d, uint32_t p, uint32_t e, uint32_t want) {
+  while (p < e) {
+    uint32_t n = (uint32_t)utf8_len(d->text + p, e - p);
+    if (p + n > want) return p == want ? p : p + n;
+    p += n;
+  }
+  return e;
+}
+
+// UTF-16 units in [p, off)
+static int units16(const Doc *d, uint32_t p, uint32_t off) {
+  int ch = 0;
+  while (p < off) {
+    int n = utf8_len(d->text + p, d->len - p);
+    ch += n == 4 ? 2 : 1;
+    p += (uint32_t)n;
+  }
+  return ch;
+}
 
 uint32_t doc_offset_lc(const Doc *d, int line, int character) {
   if (line < 0) return 0;
   if (line >= d->nlines) return d->len;
   if (character < 0) character = 0;
   uint32_t p = d->lines[line], e = line_end(d, line);
-  if (g_utf8) {
-    p = (uint32_t)character > e - p ? e : p + (uint32_t)character;
-    while (p < e && ((unsigned char)d->text[p] & 0xC0) == 0x80) p++; // (not inside a character)
-    return p;
-  }
+  if (g_utf8) return char_start(d, p, e, (uint32_t)character > e - p ? e : p + (uint32_t)character);
   int units = 0;
   while (p < e && units < character) {
-    int n = utf8_len((unsigned char)d->text[p]);
+    int n = utf8_len(d->text + p, e - p);
     units += n == 4 ? 2 : 1;
     p += (uint32_t)n;
   }
@@ -86,30 +117,14 @@ int doc_column(const Doc *d, uint32_t off, int *line_out) {
   int line = doc_line_of(d, off);
   if (line_out) *line_out = line;
   uint32_t p = d->lines[line];
-  if (g_utf8) return (int)(off - p);
-  int ch = 0;
-  while (p < off) {
-    int n = utf8_len((unsigned char)d->text[p]);
-    ch += n == 4 ? 2 : 1;
-    p += (uint32_t)n;
-  }
-  return ch;
+  return g_utf8 ? (int)(off - p) : units16(d, p, off);
 }
 
 Json *doc_position(const Doc *d, uint32_t off) {
   if (off > d->len) off = d->len;
   int line = doc_line_of(d, off);
   uint32_t p = d->lines[line];
-  int ch = 0;
-  if (g_utf8) {
-    ch = (int)(off - p);
-  } else {
-    while (p < off) {
-      int n = utf8_len((unsigned char)d->text[p]);
-      ch += n == 4 ? 2 : 1;
-      p += (uint32_t)n;
-    }
-  }
+  int ch = g_utf8 ? (int)(off - p) : units16(d, p, off);
   Json *j = json_obj();
   json_set(j, "line", json_num(line));
   json_set(j, "character", json_num(ch));
@@ -204,10 +219,22 @@ static void find_chunks(Doc *d) {
 }
 
 // the R view: non-R bytes become spaces (newlines stay)
+// (a \r alone, an old Mac line break, is a \n there: R reads it so, and tree-sitter's rows are
+// then the document's lines)
 static void make_rtext(Doc *d) {
-  if (d->lang == LANG_R) {
+  bool cr = false;
+  for (uint32_t i = 0; i < d->len && !cr; i++) cr = lone_cr(d, i);
+  if (d->lang == LANG_R && !cr) {
     if (d->rtext != d->text) free(d->rtext);
     d->rtext = d->text;
+    return;
+  }
+  if (d->lang == LANG_R) {
+    if (d->rtext == d->text) d->rtext = NULL;
+    d->rtext = xrealloc(d->rtext, d->len + 1);
+    memcpy(d->rtext, d->text, d->len + 1);
+    for (uint32_t i = 0; i < d->len; i++)
+      if (lone_cr(d, i)) d->rtext[i] = '\n';
     return;
   }
   if (d->rtext == d->text) d->rtext = NULL;
@@ -219,8 +246,46 @@ static void make_rtext(Doc *d) {
     uint32_t s = d->lines[d->chunks[c].start];
     uint32_t e = d->chunks[c].end < d->nlines ? d->lines[d->chunks[c].end] : d->len;
     memcpy(d->rtext + s, d->text + s, e - s);
-    // a chunk's last statement ends there: keep a syntax error from running into the next one
   }
+  for (uint32_t i = 0; cr && i < d->len; i++)
+    if (lone_cr(d, i)) d->rtext[i] = '\n';
+}
+
+// a chunk's code: [*s, *e), from its first line's start to its last line's end (so what's
+// missing at its end, `y <- `, is missing there, not on the fence); false if it has none
+static bool chunk_bytes(const Doc *d, int c, uint32_t *s, uint32_t *e) {
+  if (d->chunks[c].start >= d->nlines || d->chunks[c].end <= d->chunks[c].start) return false;
+  int last = (d->chunks[c].end < d->nlines ? d->chunks[c].end : d->nlines) - 1;
+  *s = d->lines[d->chunks[c].start];
+  *e = line_end(d, last);
+  return *e > *s;
+}
+
+static void free_trees(Doc *d) {
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) ts_tree_delete(d->trees[i]);
+  free(d->trees);
+  d->trees = NULL;
+  d->ntrees = 0;
+}
+
+TSNode doc_root(const Doc *d, int i) {
+  if (i < 0 || i >= d->ntrees || !d->trees[i]) return (TSNode){0};
+  return ts_tree_root_node(d->trees[i]);
+}
+
+TSNode doc_root_at(const Doc *d, uint32_t off) {
+  if (d->lang == LANG_R) return doc_root(d, 0);
+  int line = doc_line_of(d, off);
+  for (int c = 0; c < d->nchunks && c < d->ntrees; c++)
+    if (line >= d->chunks[c].start && line < d->chunks[c].end) return doc_root(d, c);
+  return (TSNode){0};
+}
+
+bool doc_has_error(const Doc *d) {
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i] && ts_node_has_error(ts_tree_root_node(d->trees[i]))) return true;
+  return false;
 }
 
 // an edit, for documents with chunks: their old R view, and where it changed
@@ -229,28 +294,57 @@ typedef struct {
   uint32_t len, start, old_end, new_end;
 } ViewEdit;
 
+static void parse_trees(Doc *d, bool incremental, ViewEdit *v) {
+  TSParser *ps = get_parser();
+  if (d->lang == LANG_R) {
+    TSTree *old = incremental && d->ntrees == 1 ? d->trees[0] : NULL;
+    ts_parser_set_included_ranges(ps, NULL, 0);
+    TSTree *t = ts_parser_parse_string(ps, old, d->rtext, d->len);
+    free_trees(d);
+    d->trees = xrealloc(NULL, sizeof *d->trees);
+    d->trees[0] = t;
+    d->ntrees = 1;
+  } else {
+    // each chunk is parsed alone (its bytes the only ones included), so `y <- ` or `f(1,` at a
+    // chunk's end is an error there, not the start of the next chunk's statement. The old trees
+    // are good if the R view changed only where the text did (else, e.g. a new ``` fence, prose
+    // became code or code prose: parsed afresh); then the chunks are the same ones
+    incremental = incremental && v && v->rtext && d->ntrees == d->nchunks &&
+                  v->len - v->old_end == d->len - v->new_end && !memcmp(v->rtext, d->rtext, v->start) &&
+                  !memcmp(v->rtext + v->old_end, d->rtext + v->new_end, v->len - v->old_end);
+    TSTree **trees = calloc((size_t)(d->nchunks ? d->nchunks : 1), sizeof *trees);
+    for (int c = 0; c < d->nchunks; c++) {
+      uint32_t s, e;
+      if (!chunk_bytes(d, c, &s, &e)) continue;
+      int last = doc_line_of(d, e);
+      TSRange r = {{(uint32_t)d->chunks[c].start, 0}, {(uint32_t)last, e - d->lines[last]}, s, e};
+      ts_parser_set_included_ranges(ps, &r, 1);
+      trees[c] = ts_parser_parse_string(ps, incremental ? d->trees[c] : NULL, d->rtext, d->len);
+    }
+    ts_parser_set_included_ranges(ps, NULL, 0);
+    free_trees(d);
+    d->trees = trees;
+    d->ntrees = d->nchunks;
+  }
+}
+
 static void reparse_edit(Doc *d, bool incremental, ViewEdit *v) {
   find_chunks(d);
   make_rtext(d);
-  // a document with chunks: its old tree is good if its R view changed only where the text did
-  // (else, e.g. a new ``` fence, prose became code or code prose: parsed afresh)
-  if (d->lang != LANG_R && incremental) {
-    incremental = v && v->rtext && v->len - v->old_end == d->len - v->new_end &&
-                  !memcmp(v->rtext, d->rtext, v->start) &&
-                  !memcmp(v->rtext + v->old_end, d->rtext + v->new_end, v->len - v->old_end);
-  }
-  TSTree *old = incremental ? d->tree : NULL;
-  TSTree *t = ts_parser_parse_string(get_parser(), old, d->rtext, d->len);
-  if (d->tree) ts_tree_delete(d->tree);
-  d->tree = t;
+  parse_trees(d, incremental, v);
   if (d->an) analysis_free(d->an);
   d->an = analyze(d);
   // a project file nobody has open: its analysis is all that's needed (trees are most of the
   // memory: ~1 KB per line); it's parsed again when opened
-  if (!d->open) {
-    ts_tree_delete(d->tree);
-    d->tree = NULL;
-  }
+  if (!d->open) free_trees(d);
+}
+
+void doc_ensure_trees(Doc *d) {
+  if (!d->ntrees) parse_trees(d, false, NULL);
+}
+
+void doc_release_trees(Doc *d) {
+  if (!d->open) free_trees(d);
 }
 
 static void reparse(Doc *d, bool incremental) { reparse_edit(d, incremental && d->lang == LANG_R, NULL); }
@@ -301,9 +395,8 @@ static Doc *doc_new(const char *uri, char *text, size_t len, int lang, bool open
   return d;
 }
 
-Doc *doc_open(const char *uri, const char *text, int version, const char *language_id) {
+Doc *doc_open(const char *uri, const char *text, size_t len, int version, const char *language_id) {
   Doc *d = doc_get(uri);
-  size_t len = strlen(text);
   if (d) {
     if (strcmp(d->uri, uri) != 0) { // (the client's spelling, in what's sent back)
       free(d->uri);
@@ -345,8 +438,8 @@ void doc_change(Doc *d, const Json *changes, int version) {
     d->rtext = NULL;
   }
   for (const Json *c = changes ? changes->child : NULL; c; c = c->next) {
-    const char *text = json_get_str(c, "text", "");
-    size_t tlen = strlen(text);
+    size_t tlen;
+    const char *text = json_get_strn(c, "text", "", &tlen); // (all of it: "\u0000" is a character)
     const Json *range = json_get(c, "range");
     if (!range) { // the whole document
       if (d->text == d->rtext) d->rtext = NULL;
@@ -380,7 +473,8 @@ void doc_change(Doc *d, const Json *changes, int version) {
     d->len = newlen;
     index_lines(d);
     edit.new_end_point = point_at(d, s + (uint32_t)tlen);
-    if (d->tree) ts_tree_edit(d->tree, &edit);
+    for (int i = 0; i < d->ntrees; i++)
+      if (d->trees[i]) ts_tree_edit(d->trees[i], &edit);
   }
   if (d->lang != LANG_R && d->rtext && d->rtext != d->text) {
     free(d->rtext);
@@ -395,7 +489,7 @@ void doc_change(Doc *d, const Json *changes, int version) {
 }
 
 static void doc_free(Doc *d) {
-  if (d->tree) ts_tree_delete(d->tree);
+  free_trees(d);
   if (d->an) analysis_free(d->an);
   if (d->rtext != d->text) free(d->rtext);
   free(d->text);

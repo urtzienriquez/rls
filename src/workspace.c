@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #define MAX_FILES 5000  // per project
+#define MAX_SIZE 2000000 // bytes: bigger files (data dumped as code) aren't indexed
 #define RESCAN_MS 3000
 
 typedef struct {
@@ -85,7 +86,7 @@ static void walk_dir(List *l, const char *dir, int depth) {
     struct stat st;
     if (stat(path, &st) != 0) continue;
     if (S_ISDIR(st.st_mode)) walk_dir(l, path, depth + 1);
-    else if (S_ISREG(st.st_mode) && is_r_file(e->d_name) && st.st_size < 2000000) list_add(l, path);
+    else if (S_ISREG(st.st_mode) && is_r_file(e->d_name) && st.st_size < MAX_SIZE) list_add(l, path);
   }
   closedir(dp);
 }
@@ -107,7 +108,8 @@ static bool git_files(List *l, const char *root) {
     if (n <= 1 || n > 4000) continue;
     char path[8200];
     snprintf(path, sizeof path, "%s/%s", root, line);
-    if (exists(path)) list_add(l, path); // (ls-files lists deleted files until they're staged)
+    struct stat st; // (ls-files lists deleted files until they're staged)
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size < MAX_SIZE) list_add(l, path);
   }
   free(line);
   return pclose(f) == 0;

@@ -198,7 +198,8 @@ static void und_walk(Und *u, TSNode n, int scope, int depth) {
         if (!ts_node_is_null(nm)) node_text(d, nm, an, sizeof an);
         char_only |= !strcmp(an, "character.only");
       }
-      if (pkg[0] && !char_only && !index_package(pkg) && strcmp(fn, "requireNamespace") != 0) {
+      // (no libraries known, no worker to tell them: nothing to say)
+      if (pkg[0] && !char_only && index_libraries_known() && !index_package(pkg) && strcmp(fn, "requireNamespace") != 0) {
         char msg[300];
         snprintf(msg, sizeof msg, "there is no package called '%s'", pkg);
         diag(d, u->out, ts_node_start_byte(v), ts_node_end_byte(v), 2, "package-not-installed", msg);
@@ -235,7 +236,15 @@ static bool sources_known(Doc *d) {
       else if (k == 1) snprintf(p, sizeof p, "%.*s/%s", slash ? (int)(slash - d->path) : 0, d->path, s);
       else if (root) snprintf(p, sizeof p, "%s/%s", root, s);
       else continue;
-      char *real = realpath(p, NULL);
+      // as the workspace's files are known (through links, as the editor spells them); then as
+      // the file really is
+      char clean[sizeof p];
+      memcpy(clean, p, sizeof p);
+      path_clean(clean);
+      char *u0 = path_to_uri(clean);
+      found = doc_get(u0) != NULL;
+      free(u0);
+      char *real = found ? NULL : realpath(p, NULL);
       if (real) {
         char *uri = path_to_uri(real);
         found = doc_get(uri) != NULL;
@@ -249,14 +258,14 @@ static bool sources_known(Doc *d) {
 }
 
 void analysis_diagnostics(Doc *d, Json *out, const Json *lints) {
-  if (!d->tree) return;
+  if (!d->ntrees) return;
   g_lints = lints;
   Json *opt = json_get(g_init_options, "diagnostics");
   if (json_get_bool(opt, "unused", true)) unused(d, out, json_get_bool(opt, "unusedParameters", true));
   Und u = {.d = d, .out = out};
   u.proj = project_of(d);
   // undefined functions: only when everything the document can see is known
-  u.check_calls = json_get_bool(opt, "undefined", true) && !ts_node_has_error(ts_tree_root_node(d->tree));
+  u.check_calls = json_get_bool(opt, "undefined", true) && !doc_has_error(d);
   if (u.check_calls) {
     u.natt = index_attached(d, u.att, 128);
     // (base among them: else the libraries aren't known yet, and nothing would be found)
@@ -275,7 +284,8 @@ void analysis_diagnostics(Doc *d, Json *out, const Json *lints) {
     u.scope_starts[i][1] = (uint32_t)i;
   }
   qsort(u.scope_starts, (size_t)u.nscopes, sizeof *u.scope_starts, by_start);
-  und_walk(&u, ts_tree_root_node(d->tree), 0, 0);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) und_walk(&u, doc_root(d, i), 0, 0);
   free(u.scope_starts);
   map_clear(&u.known, NULL);
   g_lints = NULL;

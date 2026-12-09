@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "util.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -192,6 +193,28 @@ bool is_ident_char(unsigned char c) {
          c >= 0x80;
 }
 
+bool r_reserved(const char *s) {
+  static const char *words[] = {"if", "else", "repeat", "while", "function", "for", "next", "break", "TRUE",
+                                "FALSE", "NULL", "Inf", "NaN", "NA", "NA_integer_", "NA_real_", "NA_complex_",
+                                "NA_character_", "in", "...", NULL};
+  for (int i = 0; words[i]; i++)
+    if (!strcmp(s, words[i])) return true;
+  if (s[0] == '.' && s[1] == '.' && s[2]) { // ..1, ..2: the arguments in ...
+    const char *p = s + 2;
+    while (*p >= '0' && *p <= '9') p++;
+    return !*p;
+  }
+  return false;
+}
+
+bool r_syntactic(const char *s) {
+  if (!*s || isdigit((unsigned char)*s) || *s == '_') return false;
+  if (s[0] == '.' && isdigit((unsigned char)s[1])) return false;
+  for (const char *p = s; *p; p++)
+    if (!is_ident_char((unsigned char)*p)) return false;
+  return !r_reserved(s);
+}
+
 bool starts_with(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
 
 static int hexval(char c) {
@@ -224,6 +247,30 @@ char *path_to_uri(const char *path) {
     else str_fmt(&b, "%%%02X", *p);
   }
   return str_take(&b);
+}
+
+// lexically: a/./b -> a/b, a/x/../b -> a/b (the workspace's files are known by such paths, through
+// its links as the editor spells them; realpath() would resolve the links)
+void path_clean(char *path) {
+  if (path[0] != '/') return;
+  char *out = path, *p = path;
+  while (*p) {
+    while (*p == '/') p++;
+    char *e = p;
+    while (*e && *e != '/') e++;
+    size_t n = (size_t)(e - p);
+    if (n == 1 && p[0] == '.') {
+    } else if (n == 2 && p[0] == '.' && p[1] == '.') {
+      while (out > path && *--out != '/') {}
+    } else if (n) {
+      *out++ = '/';
+      memmove(out, p, n);
+      out += n;
+    }
+    p = e;
+  }
+  if (out == path) *out++ = '/';
+  *out = 0;
 }
 
 // ---------------------------------------------------------------------------------------------

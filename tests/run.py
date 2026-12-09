@@ -739,6 +739,231 @@ def utf16_positions(c):
         c2.close()
 
 
+# ---------------------------------------------------------------------------------------------
+# regressions
+
+
+def _sel_nests(r):
+    key = lambda q: (q["line"], q["character"])
+    prev = None
+    while r:
+        g = r["range"]
+        if prev:
+            ok(key(g["start"]) <= key(prev["start"]) and key(g["end"]) >= key(prev["end"]), f"{g} contains {prev}")
+        prev, r = g, r.get("parent")
+
+
+@test
+def chunks_parse_alone(c):
+    rmd = os.path.join(TMP, "alone.Rmd")
+    src = ("---\ntitle: t\n---\n\n```{r}\ny <- \n```\n\nSome text.\n\n```{r}\nz <- 2\n```\n\n"
+           "```{r}\nf(1,\n```\n\nmore\n\n```{r}\ng <- 3\n```\n")
+    c.open(rmd, src)
+    diags = c.wait_notification("textDocument/publishDiagnostics", lambda m: m["params"]["uri"] == uri(rmd))
+    lines = sorted(x["range"]["start"]["line"] for x in diags["params"]["diagnostics"] if x["source"] == "rls")
+    eq(lines, [5, 15], "each chunk's error in that chunk")
+    syms = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri(rmd)}})
+    eq([(s["name"], s["range"]["start"]["line"], s["range"]["end"]["line"]) for s in syms],
+       [("y", 5, 5), ("z", 11, 11), ("g", 21, 21)], "symbols stay in their chunks")
+    for line, ch in ((5, 0), (11, 2), (15, 2), (21, 0)):
+        r = c.request("textDocument/selectionRange", {"textDocument": {"uri": uri(rmd)}, "positions": [{"line": line, "character": ch}]})
+        _sel_nests(r[0])
+    # an edit inside a chunk (the trees are reused): finishing y's statement
+    c.change(rmd, "1", {"start": {"line": 5, "character": 5}, "end": {"line": 5, "character": 5}})
+    d = c.request("textDocument/definition", c.at(rmd, 21, 0))
+    eq(pos(d), (21, 0), "g")
+    diags = c.wait_notification("textDocument/publishDiagnostics", lambda m: m["params"]["uri"] == uri(rmd))
+    eq(sorted(x["range"]["start"]["line"] for x in diags["params"]["diagnostics"] if x["source"] == "rls"), [15], "fixed")
+
+
+def _apply(src, edits):
+    lines = src.split("\n")
+    off = lambda p: sum(len(l) + 1 for l in lines[:p["line"]]) + p["character"]
+    for e in sorted(edits, key=lambda e: off(e["range"]["start"]), reverse=True):
+        src = src[:off(e["range"]["start"])] + e["newText"] + src[off(e["range"]["end"]):]
+    return src
+
+
+@test
+def formatting_keeps_strings_and_indents(c):
+    f = os.path.join(TMP, "fs.R")
+    src = 'f <- function() {\n  x <- "a\nb"\n  y<-1\n}\n'
+    c.open(f, src)
+    edits = c.request("textDocument/rangeFormatting", {"textDocument": {"uri": uri(f)}, "range": {
+        "start": {"line": 1, "character": 0}, "end": {"line": 4, "character": 0}}, "options": {}}, timeout=60)
+    eq(_apply(src, edits), 'f <- function() {\n  x <- "a\nb"\n  y <- 1\n}\n', "a string's lines aren't indented")
+    # a chunk in a list item: its code stays indented as its fence is
+    rmd = os.path.join(TMP, "li.Rmd")
+    src = "1. Item\n\n    ```{r}\n    x<-1\n    if (x) {\n    y\n    }\n    ```\n"
+    c.open(rmd, src)
+    edits = c.request("textDocument/formatting", {"textDocument": {"uri": uri(rmd)}, "options": {}}, timeout=60)
+    eq(_apply(src, edits), "1. Item\n\n    ```{r}\n    x <- 1\n    if (x) {\n      y\n    }\n    ```\n", "indented chunk")
+
+
+@test
+def restart_worker_answers_calls(c):
+    f = os.path.join(TMP, "rw.R")
+    c.open(f, "".join(f"v{i}<-function(a,b){{a+b}}\n" for i in range(300)))
+    c.request("textDocument/hover", c.at(f, 0, 1), timeout=15)
+    fid = c.send_request("textDocument/formatting", {"textDocument": {"uri": uri(f)}, "options": {}})
+    c.request("workspace/executeCommand", {"command": "rls.restartWorker"})
+    t = time.time()
+    try:
+        c.response(fid, timeout=10)
+    except LspError as e:
+        ok("no response" not in str(e), "answered: " + str(e))
+    ok(time.time() - t < 5, "not left waiting")
+
+
+@test
+def empty_imports_field(c):
+    root = project("emptyimp", {"DESCRIPTION": "Package: ei\nVersion: 0.1\nImports:\nSuggests: testthat\n",
+                                "R/f.R": "f <- function() glue::glue(\"x\")\n"})
+    f = os.path.join(root, "R/f.R")
+    c.open(f)
+    miss = wait_until(lambda: [d for d in c.diagnostics(f, 0.3) if d.get("code") == "missing-import"], 30)
+    acts = c.request("textDocument/codeAction", {"textDocument": {"uri": uri(f)}, "range": miss[0]["range"], "context": {"diagnostics": miss}})
+    fix = [a for a in acts if a["title"] == "Add glue to Imports in DESCRIPTION"][0]
+    ed = fix["edit"]["changes"][uri(os.path.join(root, "DESCRIPTION"))][0]
+    eq((pos(ed), ed["newText"]), ((2, 8), "\n    glue"), "no comma in an empty field")
+
+
+@test
+def rename_names_and_arguments(c):
+    root = project("ren", {"r.R": "f <- function(a, b = 2) a + b\nf(a = 3)\nf(b = 1, a = 2)\ng <- function() {\n"
+                                  "  h <- function(a) a\n  h(a = 1)\n  f(a = 9)\n}\nx <- 1\n",
+                           "other.R": "f(a = 5)\n"})
+    f, o = os.path.join(root, "r.R"), os.path.join(root, "other.R")
+    c.open(f)
+    wait_until(lambda: c.request("textDocument/references", c.at(f, 0, 0, context={"includeDeclaration": True})) and
+               len(c.request("textDocument/references", c.at(f, 0, 0, context={"includeDeclaration": True}))) == 5)
+    ch = c.request("textDocument/rename", c.at(f, 0, 14, newName="aa"))["changes"]
+    eq(sorted(pos(e) for e in ch[uri(f)]), [(0, 14), (0, 24), (1, 2), (2, 9), (6, 4)], "the parameter, and f(a = )")
+    eq([pos(e) for e in ch[uri(o)]], [(0, 2)], "in another file")
+    ch = c.request("textDocument/rename", c.at(f, 4, 16, newName="z"))["changes"]
+    eq(sorted(pos(e) for e in ch[uri(f)]), [(4, 16), (4, 19), (5, 4)], "a local function's parameter: its calls only")
+    for bad in ("if", "TRUE", "...", "..2", "NA_real_"):
+        try:
+            c.request("textDocument/rename", c.at(f, 8, 0, newName=bad))
+            ok(False, bad + " refused")
+        except LspError as e:
+            ok("reserved" in str(e), str(e))
+    for name, text in ((".1x", "`.1x`"), ("_a", "`_a`"), ("ok.2", "ok.2")):
+        ch = c.request("textDocument/rename", c.at(f, 8, 0, newName=name))["changes"]
+        eq(ch[uri(f)][0]["newText"], text, name)
+
+
+@test
+def completion_quotes_local_names(c):
+    f = os.path.join(TMP, "cq.R")
+    c.open(f, "`my var` <- 1\n`if` <- 2\nmy\n")
+    items = c.request("textDocument/completion", c.at(f, 2, 2))["items"]
+    got = [(i["label"], i.get("insertText")) for i in items if i["label"] == "my var"]
+    eq(got, [("my var", "`my var`")], "backticked")
+
+
+@test
+def symlinked_root(c):
+    real = project("real7", {"main.R": "source(\"sub/h.R\")\nnot_a_real_fn_q(1)\n", "sub/h.R": "h <- 1\n"})
+    link = os.path.join(TMP, "link7")
+    os.symlink(real, link)
+    c.close()
+    c2 = client("symlinked_root", env=c.env, root=link, options={"lint": False})
+    try:
+        m = os.path.join(link, "main.R")
+        c2.open(m)
+        got = wait_until(lambda: [d for d in c2.diagnostics(m, 0.5) if d.get("code") == "undefined-function"], 30)
+        ok(got, "source()d through the link: still checked")
+        r = wait_until(lambda: c2.request("workspace/willRenameFiles", {"files": [{
+            "oldUri": uri(os.path.join(link, "sub/h.R")), "newUri": uri(os.path.join(link, "sub/h2.R"))}]}))
+        eq(r["changes"][uri(m)][0]["newText"], "sub/h2.R", "the source() path")
+    finally:
+        c2.close()
+
+
+@test
+def big_files_in_git_skipped(c):
+    root = project("bigsym", {"small.R": "small_sym_q <- 1\n"})
+    shutil.rmtree(os.path.join(root, ".git"))
+    subprocess.run(["git", "init", "-q", root], check=True)
+    with open(os.path.join(root, "big.R"), "w") as fh:
+        fh.write("big_sym_q <- 1\n" + "x <- c(" + "1," * 1200000 + "1)\n")
+    c.close()
+    c2 = client("big_files_in_git", env=c.env, root=root, options={"worker": False})
+    try:
+        ok(wait_until(lambda: c2.request("workspace/symbol", {"query": "small_sym_q"})), "the small file")
+        eq(c2.request("workspace/symbol", {"query": "big_sym_q"}), [], "the big one isn't indexed")
+    finally:
+        c2.close()
+
+
+@test
+def no_libraries_no_package_warnings(c):
+    c.close()
+    env = dict(c.env, XDG_CACHE_HOME=os.path.join(TMP, "nocache"))
+    c2 = client("no_libraries", env=env, options={"worker": False})
+    try:
+        f = os.path.join(TMP, "nl.R")
+        c2.open(f, "library(stats)\nlibrary(notapkgzz)\n")
+        c2.drain(1)
+        eq([d["message"] for d in c2.diagnostics(f, 0.5) if d.get("code") == "package-not-installed"], [], "nothing known: nothing said")
+    finally:
+        c2.close()
+
+
+@test
+def invalid_utf8_columns(c):
+    c.close()
+    c2 = client("invalid_utf8", utf8=False, options={"worker": False})
+    try:
+        root = project("lat", {})
+        with open(os.path.join(root, "lat.R"), "wb") as fh:
+            fh.write(b'x <- "\xe9t\xe9"; target_q <- 1\n')
+        u = os.path.join(root, "use.R")
+        with open(u, "w") as fh:
+            fh.write("target_q + 1\n")
+        c2.open(u)
+        d = wait_until(lambda: c2.request("textDocument/definition", c2.at(u, 0, 1)))
+        eq((pos(d), d["range"]["end"]["character"]), ((0, 12), 20), "a Latin-1 byte is one unit")
+    finally:
+        c2.close()
+
+
+@test
+def protocol_edges(c):
+    rmd = os.path.join(TMP, "unclosed.Rmd")
+    c.open(rmd, "# T\n\n```{r}\nx <- 1\ny <- 2\n")
+    folds = c.request("textDocument/foldingRange", {"textDocument": {"uri": uri(rmd)}})
+    ok(all(f["endLine"] <= 5 for f in folds) and any(f["startLine"] == 2 for f in folds), f"within the document: {folds}")
+    # \r alone is a line break; \r\n one too
+    f = os.path.join(TMP, "cr.R")
+    c.open(f, "a <- 1\rb <- a\r\nb\n")
+    eq(pos(c.request("textDocument/definition", c.at(f, 1, 5))), (0, 0), "a, from line 1")
+    eq(pos(c.request("textDocument/definition", c.at(f, 2, 0))), (1, 0), "b, after \\r\\n")
+    # \u0000 doesn't end the document
+    z = os.path.join(TMP, "nul.R")
+    c.open(z, "s <- \"\u0000\"\nkeep_q <- 1\nkeep_q\n")
+    eq(pos(c.request("textDocument/definition", c.at(z, 2, 1))), (1, 0), "text after a NUL")
+    c.change(z, "t <- 2\n\u0000\nt\n")
+    eq(pos(c.request("textDocument/definition", c.at(z, 2, 0))), (0, 0), "after a change too")
+    # huge numbers: no crash
+    c.request("textDocument/rangeFormatting", {"textDocument": {"uri": uri(z)}, "options": {}, "range": {
+        "start": {"line": 1e300, "character": 0}, "end": {"line": -1e300, "character": 1e300}}}, timeout=30)
+    c.request("completionItem/resolve", {"label": "x", "data": {"uri": uri(f), "def": 1e300}})
+    c.request("textDocument/codeAction", {"textDocument": {"uri": uri(f)}, "range": {"start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 0}}, "context": {"diagnostics": [{"source": "lintr", "code": "x",
+        "range": {"start": {"line": 1e300, "character": 0}, "end": {"line": 0, "character": 0}}}]}})
+    c.request("textDocument/hover", c.at(f, 0, 0))
+
+
+@test
+def test_lens_description_value(c):
+    f = os.path.join(TMP, "test-lens.R")
+    c.open(f, 'test_that("adds \\"q\\" \\u00e9\\x41", {\n  expect_true(TRUE)\n})\nit(\'it\\\'s\', {})\n')
+    lenses = c.request("textDocument/codeLens", {"textDocument": {"uri": uri(f)}})
+    eq([l["command"]["arguments"][1] for l in lenses], ['adds "q" éA', "it's"], "the strings' values")
+
+
 def main():
     names = sys.argv[1:]
     failed = 0

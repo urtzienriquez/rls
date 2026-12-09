@@ -94,7 +94,7 @@ static void lint_fixes(Doc *d, Json *params, Json *out) {
     if (strcmp(json_get_str(dg, "source", ""), "lintr") != 0) continue;
     const char *code = json_get_str(dg, "code", "");
     Json *r = json_get(dg, "range");
-    int line = (int)json_get_num(json_get(r, "start"), "line", 0);
+    int line = json_get_int(json_get(r, "start"), "line", 0);
     if (line < 0 || line >= d->nlines) continue;
     if (styler_fixes(code)) {
       if (first < 0 || line < first) first = line;
@@ -168,14 +168,16 @@ void code_action_resolve(Json *a, Json *id) {
   Resolve *r = calloc(1, sizeof *r);
   r->id = json_clone(id);
   r->action = json_clone(a);
-  formatting_cb(d, (int)json_get_num(data, "first", 0), (int)json_get_num(data, "last", 0), on_styled, r);
+  formatting_cb(d, json_get_int(data, "first", 0), json_get_int(data, "last", 0), on_styled, r);
 }
 
 // ---------------------------------------------------------------------------------------------
 // the call at the cursor: split / join its arguments
 
 static void call_actions(Doc *d, uint32_t off, Json *out) {
-  TSNode n = ts_node_descendant_for_byte_range(ts_tree_root_node(d->tree), off, off);
+  TSNode root = doc_root_at(d, off);
+  if (ts_node_is_null(root)) return;
+  TSNode n = ts_node_descendant_for_byte_range(root, off, off);
   TSNode call = {0};
   bool found = false;
   for (; !ts_node_is_null(n); n = ts_node_parent(n))
@@ -404,7 +406,7 @@ void code_action(Doc *d, Json *params, Json *id) {
   uint32_t off = doc_offset(d, json_get(json_get(params, "range"), "start"));
   lint_fixes(d, params, out);
   import_fixes(d, params, out);
-  if (d->tree && doc_in_r(d, off)) {
+  if (d->ntrees && doc_in_r(d, off)) {
     call_actions(d, off, out);
     namespace_actions(d, off, out);
     roxygen_action(d, off, out);

@@ -367,15 +367,8 @@ static Json *add_item(Items *it, const char *label, int kind, const char *detail
   return x;
 }
 
-static bool syntactic(const char *s) {
-  if (!*s || isdigit((unsigned char)*s) || *s == '_') return false;
-  if (s[0] == '.' && isdigit((unsigned char)s[1])) return false;
-  for (const char *p = s; *p; p++)
-    if (!is_ident_char((unsigned char)*p)) return false;
-  static const char *reserved[] = {"if", "else", "repeat", "while", "function", "for", "next", "break",
-                                   "TRUE", "FALSE", "NULL", "Inf", "NaN", "NA", "in", NULL};
-  return !in_list(s, reserved);
-}
+// (`...` and ..1 as they are: written so, in a function that has them)
+static bool syntactic(const char *s) { return r_syntactic(s) || (s[0] == '.' && s[1] == '.' && r_reserved(s)); }
 
 static void add_name(Items *it, const char *name, const char *detail, const char *sort, bool quoted) {
   if (quoted || syntactic(name)) {
@@ -440,7 +433,11 @@ static void set_def_resolve(Json *item, const Doc *d, const Def *df, const char 
 
 static void add_def(Items *it, const Doc *d, const Def *df, const char *sort, const char *detail) {
   int kind = df->kind == SYM_FUNC ? CK_FUNCTION : CK_VARIABLE;
-  Json *x = add_item(it, df->name, kind, detail, sort, NULL);
+  char ins[600];
+  bool quote = !syntactic(df->name); // (`my var` <- 1: inserted as it's written)
+  if (quote) snprintf(ins, sizeof ins, "`%s`", df->name);
+  Json *x = add_item(it, df->name, kind, detail, sort, quote ? ins : NULL);
+  if (x && quote) json_set(x, "filterText", json_str(df->name));
   if (x && df->kind == SYM_FUNC && roxygen_block(d, doc_line_of(d, df->full_start)) >= 0) set_def_resolve(x, d, df, NULL);
 }
 
@@ -741,7 +738,7 @@ static void comment_completion(Doc *d, uint32_t off, int line, Items *it) {
 
 void completion(Doc *d, uint32_t off, Json *id) {
   Items it = {.items = json_arr()};
-  if (!doc_in_r(d, off) || !d->tree) {
+  if (!doc_in_r(d, off) || !d->ntrees) {
     if (d->lang != LANG_R) prose_completion(d, off, &it);
     respond(&it, id);
     return;
@@ -917,7 +914,9 @@ static bool resolve_own(Json *item, Json *data, Json *id) {
   const char *uri = json_get_str(data, "uri", NULL);
   if (!uri) return false;
   Doc *d = doc_get(uri);
-  uint32_t start = (uint32_t)json_get_num(data, "def", -1);
+  int def = json_get_int(data, "def", -1);
+  if (def < 0) return false;
+  uint32_t start = (uint32_t)def;
   const char *arg = json_get_str(data, "arg", NULL);
   Json *out = json_clone(item);
   for (int i = 0; d && i < d->an->ndefs; i++) {

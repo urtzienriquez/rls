@@ -392,4 +392,8 @@ void worker_stop(void) {
     usleep(50000);
   }
   reap();
+  // its calls won't be answered (its I/O thread's messages are from a worker that's gone):
+  // failed now, so whoever waits on them (a formatting, the linter, an index) isn't left waiting
+  ninflight = 0;
+  fail_all("the worker R was stopped");
 }

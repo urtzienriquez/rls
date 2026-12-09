@@ -97,7 +97,8 @@ static void syntax_errors(Doc *d, TSNode root, Json *out, int *count) {
 void publish_diagnostics(Doc *d) {
   Json *list = json_arr();
   int count = 0;
-  if (d->tree) syntax_errors(d, ts_tree_root_node(d->tree), list, &count);
+  for (int i = 0; i < d->ntrees; i++)
+    if (d->trees[i]) syntax_errors(d, doc_root(d, i), list, &count);
   Json *lints = lint_diagnostics(d);
   analysis_diagnostics(d, list, lints);
   if (lints) {
@@ -126,8 +127,9 @@ static bool strip_backticks(char *s) {
 
 bool ident_at(const Doc *d, uint32_t off, Ident *id) {
   memset(id, 0, sizeof *id);
-  if (!d->tree || !doc_in_r(d, off)) return false;
-  TSNode root = ts_tree_root_node(d->tree);
+  if (!d->ntrees || !doc_in_r(d, off)) return false;
+  TSNode root = doc_root_at(d, off);
+  if (ts_node_is_null(root)) return false;
   for (int k = 0; k < 2; k++) {
     uint32_t o = k == 0 ? off : off - 1;
     if (k == 1 && off == 0) break;
@@ -337,10 +339,69 @@ Json *prepare_rename(Doc *d, uint32_t off) {
   return r;
 }
 
-Json *rename_symbol(Doc *d, uint32_t off, const char *new_name) {
+// renaming a function's parameter: its name where it's an argument of that function, f(a = 3)
+typedef struct {
+  const Doc *home;  // where the function is defined
+  const Def *fn;    // the function
+  const char *param;
+  Json *out;        // locations
+} ArgQuery;
+
+static void arg_names_in(Doc *d, void *ud) {
+  ArgQuery *q = ud;
+  if (!same_project(q->home, d)) return;
+  if (d != q->home && q->fn->scope != 0) return; // (a local function: called only in its file)
+  Analysis *a = d->an;
+  bool any = false;
+  for (int i = 0; i < a->nrefs && !any; i++)
+    any = a->refs[i].call && !strcmp(a->refs[i].name, q->fn->name);
+  if (!any) return;
+  bool had = d->ntrees > 0;
+  doc_ensure_trees(d);
+  for (int i = 0; i < a->nrefs; i++) {
+    const Ref *r = &a->refs[i];
+    if (!r->call || strcmp(r->name, q->fn->name) != 0) continue;
+    // the call is this function's: its def here, or (another file) no def of the name there
+    const Def *df = resolve_in(a, r->name, r->start, r->scope);
+    if (d == q->home ? df != q->fn : df != NULL) continue;
+    TSNode root = doc_root_at(d, r->start);
+    if (ts_node_is_null(root)) continue;
+    TSNode n = ts_node_descendant_for_byte_range(root, r->start, r->end);
+    TSNode call = ts_node_parent(n);
+    if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call") != 0) continue;
+    TSNode fn = ts_node_child_by_field_name(call, "function", 8);
+    if (ts_node_start_byte(fn) != r->start || ts_node_end_byte(fn) != r->end) continue;
+    TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
+    uint32_t na = ts_node_named_child_count(args);
+    for (uint32_t k = 0; k < na; k++) {
+      TSNode arg = ts_node_named_child(args, k);
+      TSNode name = ts_node_child_by_field_name(arg, "name", 4);
+      if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) continue;
+      char nm[256];
+      node_text(d, name, nm, sizeof nm);
+      size_t l = strlen(nm);
+      if (l >= 2 && nm[0] == '`' && nm[l - 1] == '`') {
+        memmove(nm, nm + 1, l - 2);
+        nm[l - 2] = 0;
+      }
+      if (!strcmp(nm, q->param)) json_push(q->out, location(d, ts_node_start_byte(name), ts_node_end_byte(name)));
+    }
+  }
+  if (!had) doc_release_trees(d);
+}
+
+Json *rename_symbol(Doc *d, uint32_t off, const char *new_name, const char **why) {
   RefQuery q = {0};
   Ident id;
-  if (!*new_name || strchr(new_name, '`') || strchr(new_name, '\n')) return NULL; // (no valid name)
+  *why = "nothing to rename here";
+  if (!*new_name || strchr(new_name, '`') || strchr(new_name, '\n') || strlen(new_name) > 400) {
+    *why = "not a name";
+    return NULL;
+  }
+  if (r_reserved(new_name)) { // (`if` <- 1 would do, but nobody wants it)
+    *why = "a reserved word in R";
+    return NULL;
+  }
   if (!ref_query(d, off, &q, &id)) return NULL;
   Doc *where;
   if (!find_def(d, id.name, id.start, &where)) return NULL; // (a package's: not ours to rename)
@@ -348,13 +409,16 @@ Json *rename_symbol(Doc *d, uint32_t off, const char *new_name) {
   q.include_decl = true;
   if (q.local >= 0) refs_in(d, &q);
   else doc_foreach(refs_in, &q);
+  // a parameter: also where it's named in calls of its function
+  const Def *df = resolve(d->an, id.name, id.start);
+  if (df && df->kind == SYM_PARAM && df->scope > 0 && d->an->scopes[df->scope].def >= 0) {
+    ArgQuery aq = {d, &d->an->defs[d->an->scopes[df->scope].def], id.name, q.out};
+    if (aq.fn->kind == SYM_FUNC) doc_foreach(arg_names_in, &aq);
+  }
   // locations -> {changes: {uri: [edits]}}
   Json *changes = json_obj();
-  bool plain = true;
-  for (const char *p = new_name; *p; p++) plain &= is_ident_char((unsigned char)*p);
-  plain &= !isdigit((unsigned char)new_name[0]) && new_name[0] != '_';
   char text[512];
-  snprintf(text, sizeof text, plain ? "%s" : "`%s`", new_name);
+  snprintf(text, sizeof text, r_syntactic(new_name) ? "%s" : "`%s`", new_name);
   for (Json *l = q.out->child; l; l = l->next) {
     const char *uri = json_get_str(l, "uri", "");
     Json *list = json_get(changes, uri);
