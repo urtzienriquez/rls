@@ -95,7 +95,8 @@ static void unused(Doc *d, Json *out, bool params) {
     char msg[400];
     if (df->kind == SYM_PARAM) snprintf(msg, sizeof msg, "parameter `%s` is never used", df->name);
     else snprintf(msg, sizeof msg, "`%s` is assigned but never used", df->name);
-    Json *dg = diag(d, out, df->start, df->end, 4, df->kind == SYM_PARAM ? "unused-parameter" : "unused-variable", msg);
+    // (a warning, faded: as clangd's unused variables and parameters)
+    Json *dg = diag(d, out, df->start, df->end, 2, df->kind == SYM_PARAM ? "unused-parameter" : "unused-variable", msg);
     json_push(json_set(dg, "tags", json_arr()), json_num(1)); // (Unnecessary: shown faded)
   }
   free(read);

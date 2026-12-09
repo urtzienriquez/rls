@@ -42,7 +42,7 @@ of the next chunk's).
   (a rescan every 3 s)
 - **diagnostics**: syntax errors (tree-sitter, as you type), and lintr's (on open, after a pause in
   typing, and on save); and from the analysis, as you type: unused variables and parameters in
-  functions (faded), calls to functions that exist nowhere (only once every attached package is
+  functions (faded warnings, as clangd shows them), calls to functions that exist nowhere (only once every attached package is
   indexed), `library()` of packages that aren't installed, and in a package, `pkg::` uses the
   DESCRIPTION doesn't declare (with a fix: add it to Imports). What lintr's
   `object_usage_linter` reports already isn't repeated

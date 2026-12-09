@@ -273,6 +273,11 @@ def lint_while_editing(c):
     ok(got, "lintr ran after the change, without a save")
     c.change(f, "x <- 1\n")
     wait_until(lambda: not [d for d in lintr() if d["code"] == "assignment_linter"], timeout=15)
+    # lintr's unused variable: a faded warning over the whole name (as rls's own, and clangd's)
+    c.change(f, "f <- function() {\n  total <- 1\n  2\n}\n")
+    got = wait_until(lambda: [d for d in lintr() if "may not be used" in d["message"]], timeout=15)
+    eq([(d["severity"], d.get("tags"), d["range"]["start"]["character"], d["range"]["end"]["character"]) for d in got],
+       [(2, [1], 2, 7)], "lintr's unused variable")
 
 
 @test
@@ -462,6 +467,8 @@ def analysis_diagnostics(c):
     got = wait_until(lambda: (lambda s: s if want <= s else None)({(d["range"]["start"]["line"], d.get("code")) for d in c2.diagnostics(f, 0.5)}), 30)
     ok(got, f"diagnostics: {c2.diagnostics(f)}")
     ok(not any(d.get("code") == "undefined-function" for d in c2.diagnostics(f)), "a missing package: no undefined-function check")
+    eq({(d["severity"], tuple(d.get("tags", []))) for d in c2.diagnostics(f) if d.get("code", "").startswith("unused-")},
+       {(2, (1,))}, "unused: faded warnings (as clangd)")
     c2.change(f, open(f).read().replace("library(notapkg123)\n", ""))
     got = wait_until(lambda: [d for d in c2.diagnostics(f, 0.5) if d.get("code") == "undefined-function"], 30)
     eq([(d["range"]["start"]["line"], d["message"]) for d in got], [(8, 'could not find function "undefined_fun"')], "undefined functions")

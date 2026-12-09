@@ -74,11 +74,21 @@ static void on_lint(void *ud, bool ok, const char *result) {
         off++;
         while (off < eol && ((unsigned char)d->text[off] & 0xC0) == 0x80) off++;
       }
-      json_set(dg, "range", doc_range(d, off, off + 1 <= d->len ? off + 1 : off));
+      uint32_t end = off + 1 <= d->len ? off + 1 : off;
+      // an unused variable ("local variable 'x' assigned but may not be used"): as rls's own, and
+      // clangd's, a faded warning over the whole name
+      bool unused = !strcmp(f[3], "object_usage_linter") && strstr(f[4], "may not be used");
+      if (unused) {
+        const char *q = strchr(f[4], '\''), *q2 = q ? strchr(q + 1, '\'') : NULL;
+        size_t n = q && q2 ? (size_t)(q2 - q - 1) : 0;
+        if (n && off + n <= eol && !memcmp(d->text + off, q + 1, n)) end = off + (uint32_t)n;
+      }
+      json_set(dg, "range", doc_range(d, off, end));
       json_set(dg, "severity", json_num(sev));
       json_set(dg, "source", json_str("lintr"));
       json_set(dg, "code", json_str(f[3]));
       json_set(dg, "message", json_str(f[4]));
+      if (unused) json_push(json_set(dg, "tags", json_arr()), json_num(1)); // (Unnecessary: faded)
     }
     free(copy);
     publish_diagnostics(d);
