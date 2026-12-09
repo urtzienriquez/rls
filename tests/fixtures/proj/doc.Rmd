@@ -1,0 +1,15 @@
+---
+title: "Doc"
+---
+
+Some text with `r 1 + 1` inline.
+
+```{r setup, echo = FALSE}
+counts <- c(1, 2, 3)
+```
+
+More text.
+
+```{r}
+mean(counts)
+```

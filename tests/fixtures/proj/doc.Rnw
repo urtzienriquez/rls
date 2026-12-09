@@ -1,0 +1,10 @@
+\documentclass{article}
+\begin{document}
+<<first>>=
+values <- rnorm(10)
+@
+Text \Sexpr{length(values)}.
+<<>>=
+summary(values)
+@
+\end{document}
