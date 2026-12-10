@@ -93,6 +93,23 @@ local({
     paste(c(rows, data_rows), collapse = "\n")
   }
 
+  # the installed packages that export `name`, one per line (for "Add library(pkg)"): from their
+  # Meta/nsInfo.rds, without loading them; an exportPattern's package, if its help has the name
+  providers <- function(name) {
+    hits <- character()
+    for (lib in .libPaths()) for (p in list.files(lib)) {
+      ns <- tryCatch(readRDS(file.path(lib, p, "Meta", "nsInfo.rds")), error = function(e) NULL)
+      if (is.null(ns) || p %in% hits) next
+      ok <- name %in% ns$exports
+      if (!ok && length(ns$exportPatterns)) {
+        aliases <- tryCatch(names(readRDS(file.path(lib, p, "help", "aliases.rds"))), error = function(e) NULL)
+        ok <- name %in% aliases && any(vapply(ns$exportPatterns, function(r) grepl(r, name), TRUE))
+      }
+      if (ok) hits <- c(hits, p)
+    }
+    paste(sort(hits), collapse = "\n")
+  }
+
   # ---- help pages: Rd -> Markdown ----
 
   # an Rd fragment as Markdown text (inline)
@@ -427,6 +444,7 @@ local({
       },
       libpaths = paste(.libPaths(), collapse = "\n"),
       pkg_index = pkg_index(f[2L]),
+      providers = providers(f[2L]),
       help = help_page(f[2L], f[3L], f[4L], if (length(f) >= 5L) f[5L] else "full"),
       format = style(f[2L], f[3L], if (length(f) >= 4L) f[4L] else 0L),
       names = object_names(f[2L], f[3L]),

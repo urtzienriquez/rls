@@ -49,7 +49,8 @@ of the next chunk's).
 - **packages you develop**: in a project with a DESCRIPTION, its Depends and Imports and the
   NAMESPACE's imports count as attached
 - **code actions**: lintr fixes, split/join arguments, `pkg::`, roxygen skeletons and missing
-  `@param` lines, DESCRIPTION Imports
+  `@param` lines, DESCRIPTION Imports; for a function no attached package has, `library(pkg)`
+  (after the other `library()` calls) or `pkg::name`, for each installed package that exports it
 - **progress**: indexing a large project shows `$/progress`
 - **formatting**: styler, documents and ranges (in R Markdown/Rnw: just the R chunks)
 

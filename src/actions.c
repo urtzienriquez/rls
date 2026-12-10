@@ -3,6 +3,8 @@
 //             it runs styler on those lines) and "Ignore <linter> on this line" (# nolint: x.)
 //   refactor  the call at the cursor: each argument on its own line / all on one line;
 //             pkg::name <-> name; a roxygen skeleton for the function defined on the line
+//   quickfix  "could not find function": library(pkg) / pkg::name, for each installed package that
+//             exports it (the worker reads their namespaces' metadata; nothing is loaded)
 #define _GNU_SOURCE
 #include "rls.h"
 
@@ -401,17 +403,56 @@ static void roxygen_params_action(Doc *d, uint32_t off, Json *out) {
   }
 }
 
-void code_action(Doc *d, Json *params, Json *id) {
-  Json *out = json_arr();
-  uint32_t off = doc_offset(d, json_get(json_get(params, "range"), "start"));
-  lint_fixes(d, params, out);
-  import_fixes(d, params, out);
-  if (d->ntrees && doc_in_r(d, off)) {
-    call_actions(d, off, out);
-    namespace_actions(d, off, out);
-    roxygen_action(d, off, out);
-    roxygen_params_action(d, off, out);
+// ---------------------------------------------------------------------------------------------
+// "could not find function": library(pkg), or pkg::name
+
+static bool is_library_call(Doc *d, TSNode n) {
+  if (strcmp(ts_node_type(n), "call") != 0) return false;
+  TSNode f = ts_node_child_by_field_name(n, "function", 8);
+  char fn[32] = "";
+  if (!ts_node_is_null(f) && !strcmp(ts_node_type(f), "identifier")) node_text(d, f, fn, sizeof fn);
+  if (!strcmp(fn, "library") || !strcmp(fn, "require")) return true;
+  // suppressPackageStartupMessages(library(x)), ...
+  TSNode a0 = ts_node_named_child(ts_node_child_by_field_name(n, "arguments", 9), 0);
+  TSNode v = !ts_node_is_null(a0) ? ts_node_child_by_field_name(a0, "value", 5) : a0;
+  return !ts_node_is_null(v) && fn[0] && is_library_call(d, v);
+}
+
+// where a new library() goes: after the last one at the top level (of any chunk), else before the
+// first code (and the comments right above it, like its roxygen block) of the first chunk
+static int library_line(Doc *d, bool *blank_after) {
+  int last = -1, first = -1;
+  *blank_after = false;
+  for (int i = 0; i < d->ntrees; i++) {
+    if (!d->trees[i]) continue;
+    TSNode root = doc_root(d, i);
+    uint32_t nc = ts_node_named_child_count(root);
+    for (uint32_t k = 0; k < nc; k++) {
+      TSNode c = ts_node_named_child(root, k);
+      if (is_library_call(d, c)) last = (int)ts_node_end_point(c).row;
+      if (first < 0 && strcmp(ts_node_type(c), "comment") != 0) {
+        first = (int)ts_node_start_point(c).row;
+        for (int j = (int)k - 1; j >= 0; j--) { // (the comments touching it)
+          TSNode cm = ts_node_named_child(root, (uint32_t)j);
+          if (strcmp(ts_node_type(cm), "comment") != 0 || (int)ts_node_end_point(cm).row != first - 1) break;
+          first = (int)ts_node_start_point(cm).row;
+        }
+      }
+    }
+    if (first < 0) first = (int)ts_node_end_point(root).row;
   }
+  if (last >= 0) return last + 1;
+  *blank_after = true;
+  return first < 0 ? 0 : first;
+}
+
+typedef struct {
+  Json *id, *params, *out, *diag;
+  char uri[4200], name[256];
+  int version;
+} Providers;
+
+static void respond_actions(Json *id, Json *params, Json *out) {
   // only what was asked for (context.only: kinds, or their prefixes)
   Json *only = json_get(json_get(params, "context"), "only");
   if (only && only->type == J_ARR && only->child) {
@@ -434,4 +475,92 @@ void code_action(Doc *d, Json *params, Json *id) {
     out = kept;
   }
   lsp_respond(id, out);
+}
+
+static void on_providers(void *ud, bool ok, const char *result) {
+  Providers *p = ud;
+  Doc *d = doc_get(p->uri);
+  if (request_cancelled(p->id)) {
+    request_forget(p->id);
+    json_free(p->out);
+  } else {
+    // (the document changed meanwhile: its lines may be off, offer nothing new)
+    if (ok && result && *result && d && d->open && d->version == p->version) {
+      char pkgs[10][128];
+      int n = 0;
+      for (const char *l = result; *l && n < 10;) {
+        size_t len = strcspn(l, "\n");
+        if (len && len < sizeof pkgs[0]) snprintf(pkgs[n++], sizeof pkgs[0], "%.*s", (int)len, l);
+        l += len + (l[len] == '\n');
+      }
+      bool blank;
+      int line = library_line(d, &blank);
+      uint32_t at = line_start(d, line);
+      uint32_t s = doc_offset(d, json_get(json_get(p->diag, "range"), "start"));
+      bool package = project_of(d) != NULL; // (a package's code: no library(); its Imports)
+      for (int i = 0; i < n; i++) {
+        char title[400], text[300];
+        if (!package) {
+          snprintf(title, sizeof title, "Add library(%.127s)", pkgs[i]);
+          snprintf(text, sizeof text, "library(%.127s)\n%s", pkgs[i], blank ? "\n" : "");
+          Json *edits = json_arr();
+          json_push(edits, text_edit(d, at, at, text));
+          Json *a = action(p->out, title, "quickfix", d, edits);
+          json_push(json_set(a, "diagnostics", json_arr()), json_clone(p->diag));
+          if (n == 1) json_set(a, "isPreferred", json_bool(true));
+        }
+        snprintf(title, sizeof title, "Write as %.127s::%.255s", pkgs[i], p->name);
+        snprintf(text, sizeof text, "%.127s::", pkgs[i]);
+        Json *edits = json_arr();
+        json_push(edits, text_edit(d, s, s, text));
+        Json *a = action(p->out, title, "quickfix", d, edits);
+        json_push(json_set(a, "diagnostics", json_arr()), json_clone(p->diag));
+        if (n == 1 && package) json_set(a, "isPreferred", json_bool(true));
+      }
+    }
+    respond_actions(p->id, p->params, p->out);
+  }
+  json_free(p->id);
+  json_free(p->params);
+  json_free(p->diag);
+  free(p);
+}
+
+// an undefined function among the diagnostics: ask the worker who exports it (true: it answers)
+static bool provider_fixes(Doc *d, Json *params, Json *id, Json *out) {
+  if (!worker_alive()) return false;
+  Json *diags = json_get(json_get(params, "context"), "diagnostics");
+  for (Json *dg = diags ? diags->child : NULL; dg; dg = dg->next) {
+    if (strcmp(json_get_str(dg, "code", ""), "undefined-function") != 0) continue;
+    uint32_t s = doc_offset(d, json_get(json_get(dg, "range"), "start"));
+    uint32_t e = doc_offset(d, json_get(json_get(dg, "range"), "end"));
+    if (e <= s || e - s >= 256 || e > d->len) continue;
+    Providers *p = calloc(1, sizeof *p);
+    memcpy(p->name, d->text + s, e - s);
+    snprintf(p->uri, sizeof p->uri, "%s", d->uri);
+    p->version = d->version;
+    p->id = json_clone(id);
+    p->params = json_clone(params);
+    p->diag = json_clone(dg);
+    p->out = out;
+    const char *args[] = {p->name};
+    worker_call("providers", args, 1, 10000, on_providers, p);
+    return true;
+  }
+  return false;
+}
+
+void code_action(Doc *d, Json *params, Json *id) {
+  Json *out = json_arr();
+  uint32_t off = doc_offset(d, json_get(json_get(params, "range"), "start"));
+  lint_fixes(d, params, out);
+  import_fixes(d, params, out);
+  if (d->ntrees && doc_in_r(d, off)) {
+    call_actions(d, off, out);
+    namespace_actions(d, off, out);
+    roxygen_action(d, off, out);
+    roxygen_params_action(d, off, out);
+  }
+  if (provider_fixes(d, params, id, out)) return; // (answered when the worker has)
+  respond_actions(id, params, out);
 }

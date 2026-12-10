@@ -482,6 +482,36 @@ def analysis_diagnostics(c):
 
 
 @test
+def library_fixes(c):
+    root = project("script", {
+        "a.R": "# analysis\nlibrary(stats)\n\nx <- file_ext(\"a.csv\")\n",
+        "b.R": "# header\n\n#' roxygen of f\nf <- function() file_ext(\"a.csv\")\n",
+    })
+    c.close()
+    c2 = client("library_fixes2", env=c.env, options={"lint": False})
+
+    def fixes(name):
+        f = os.path.join(root, name)
+        c2.open(f)
+        und = wait_until(lambda: [d for d in c2.diagnostics(f, 0.5) if d.get("code") == "undefined-function"], 30)
+        ok(und, f"{name}: undefined file_ext: {c2.diagnostics(f)}")
+        acts = c2.request("textDocument/codeAction", {"textDocument": {"uri": uri(f)}, "range": und[0]["range"],
+                                                       "context": {"diagnostics": und, "only": ["quickfix"]}})
+        return f, {a["title"]: a for a in acts}
+
+    f, a = fixes("a.R")
+    ok("Add library(tools)" in a and "Write as tools::file_ext" in a, f"the fixes: {list(a)}")
+    ed = a["Add library(tools)"]["edit"]["changes"][uri(f)][0]
+    eq((ed["range"]["start"]["line"], ed["newText"]), (2, "library(tools)\n"), "after the last library()")
+    ed = a["Write as tools::file_ext"]["edit"]["changes"][uri(f)][0]
+    eq((ed["range"]["start"], ed["newText"]), ({"line": 3, "character": 5}, "tools::"), "pkg::")
+    f, a = fixes("b.R")
+    ed = a["Add library(tools)"]["edit"]["changes"][uri(f)][0]
+    eq((ed["range"]["start"]["line"], ed["newText"]), (2, "library(tools)\n\n"), "no library() yet: above the code and its roxygen")
+    c2.close()
+
+
+@test
 def completion_extras(c):
     q = os.path.join(TMP, "z.qmd")
     c.open(q, "---\ntitle: x\n---\n\n```{r}\n#| label: fig-scatter\n#| fig-cap: \"A scatter\"\n#| ec\n#| echo: \nplot(1)\n```\n\nSee @fig\n")
